@@ -412,6 +412,7 @@ fn child_view(node: &NodeInfo) -> Value {
         "kind": node.kind,
         "slug": node.slug(),
         "path": node.path,
+        "open_issues": node.open_issues,
     });
     if node.kind == NodeKind::Repo {
         view["clone_url"] = json!(node.clone_url);
@@ -439,7 +440,11 @@ async fn list_top_level(state: &GatewayState, flat: bool) -> Result<Response, Ap
     let top = children(state, &root, None).await?;
     if !flat {
         let listed: Vec<Value> = top.iter().map(child_view).collect();
-        return Ok(Json(json!({ "children": listed })).into_response());
+        let total = group_handle(&state.client, &root, None)?
+            .send(GroupStatusQuery {})
+            .await?
+            .open_issues;
+        return Ok(Json(json!({ "children": listed, "open_issues": total })).into_response());
     }
     let mut all = Vec::new();
     let mut pending = top;
@@ -467,6 +472,7 @@ async fn read_node(state: &GatewayState, path: &NodePath) -> Result<Response, Ap
                 .send(GroupStatusQuery {})
                 .await?;
             view["hosted_in"] = json!(status.pool);
+            view["open_issues"] = json!(status.open_issues);
             let listed: Vec<Value> = children(state, &node.id, node.pool.clone())
                 .await?
                 .iter()
@@ -479,6 +485,7 @@ async fn read_node(state: &GatewayState, path: &NodePath) -> Result<Response, Ap
                 .send(RepoStatusQuery {})
                 .await?;
             view["hosted_in"] = json!(status.pool);
+            view["open_issues"] = json!(status.open_issues);
         }
     }
     Ok(Json(view).into_response())
