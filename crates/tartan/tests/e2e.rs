@@ -393,15 +393,15 @@ async fn sign_in_sign_push_and_protect_main() {
     forge
         .call(
             reqwest::Method::POST,
-            "/-/api/orgs",
-            Some(json!({"slug": "acme"})),
+            "/-/api/tree",
+            Some(json!({"kind": "group", "slug": "acme"})),
         )
         .await;
     let repo = forge
         .call(
             reqwest::Method::POST,
-            "/-/api/orgs/acme/repos",
-            Some(json!({"slug": "api"})),
+            "/-/api/tree/acme",
+            Some(json!({"kind": "repo", "slug": "api"})),
         )
         .await;
     let clone_url = repo["clone_url"].as_str().expect("clone url").to_owned();
@@ -526,7 +526,7 @@ async fn sign_in_sign_push_and_protect_main() {
     let main = forge
         .call(
             reqwest::Method::GET,
-            "/-/api/orgs/acme/repos/api/signatures?ref=refs/heads/main",
+            "/-/api/tree/acme/api/-/signatures?ref=refs/heads/main",
             None,
         )
         .await;
@@ -535,7 +535,7 @@ async fn sign_in_sign_push_and_protect_main() {
     let status = forge
         .call(
             reqwest::Method::GET,
-            "/-/api/orgs/acme/repos/api/config/status",
+            "/-/api/tree/acme/api/-/config/status",
             None,
         )
         .await;

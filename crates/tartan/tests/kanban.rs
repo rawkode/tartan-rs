@@ -139,10 +139,12 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
         .put("/-/api/subscribers/config", json!({"pattern": "config.*"}))
         .await;
     assert_eq!(status, 204);
-    forge.ok("/-/api/orgs", json!({"slug": "acme"})).await;
+    forge
+        .ok("/-/api/tree", json!({"kind": "group", "slug": "acme"}))
+        .await;
     for repo in ["api", "web"] {
         forge
-            .ok("/-/api/orgs/acme/repos", json!({"slug": repo}))
+            .ok("/-/api/tree/acme", json!({"kind": "repo", "slug": repo}))
             .await;
     }
 
@@ -183,7 +185,7 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
         .until_installed("acme/api", &["issues.tartan.rawkode.academy@0.7.0"])
         .await;
     let issues_tool = |tool: &str| {
-        format!("/-/api/orgs/acme/repos/api/extensions/issues.tartan.rawkode.academy/tools/{tool}")
+        format!("/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/tools/{tool}")
     };
     let created = forge
         .ok(
@@ -236,7 +238,7 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
     }
 
     let kanban = |tool: &str| {
-        format!("/-/api/orgs/acme/repos/api/extensions/kanban.tartan.rawkode.academy/tools/{tool}")
+        format!("/-/api/tree/acme/api/-/extensions/kanban.tartan.rawkode.academy/tools/{tool}")
     };
     let listed = forge.ok(&kanban("list_boards"), json!({})).await;
     assert_eq!(
@@ -452,7 +454,7 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
         .post(format!(
             "{}{}",
             forge.base,
-            "/-/api/orgs/acme/repos/api/extensions/issues.tartan.rawkode.academy/tools/create"
+            "/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/tools/create"
         ))
         .header("cookie", format!("tartan_session={session}"))
         .header("origin", &forge.base)
@@ -508,7 +510,7 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
 
     // Contributions (spec: extension-contributions): the owner sees both extensions' pages,
     // actions and badges; a reader sees the pages but no action, and renders without intents.
-    let contributions = "/-/api/orgs/acme/repos/api/contributions";
+    let contributions = "/-/api/tree/acme/api/-/contributions";
     let (status, owned) = forge.get(contributions).await;
     assert_eq!(status, 200, "{owned}");
     assert_eq!(owned["catalogue"], "tartan-slots@1");
@@ -546,7 +548,7 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
     assert_eq!(read["rights"], json!(["read"]));
 
     let render = |extension: &str, name: &str| {
-        format!("/-/api/orgs/acme/repos/api/extensions/{extension}/render/{name}")
+        format!("/-/api/tree/acme/api/-/extensions/{extension}/render/{name}")
     };
     let kanban_id = "kanban.tartan.rawkode.academy";
     let owned_board = forge
@@ -573,14 +575,14 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
     );
     let moved = forge
         .ok(
-            "/-/api/orgs/acme/repos/api/extensions/kanban.tartan.rawkode.academy/actions/move",
+            "/-/api/tree/acme/api/-/extensions/kanban.tartan.rawkode.academy/actions/move",
             json!({"payload": {"board": "open", "number": 1, "column": "closed"}, "contribution": "board"}),
         )
         .await;
     assert_eq!(moved["invalidate"], json!(["board"]), "{moved}");
     let (status, refused) = forge
         .post(
-            "/-/api/orgs/acme/repos/api/extensions/kanban.tartan.rawkode.academy/actions/move",
+            "/-/api/tree/acme/api/-/extensions/kanban.tartan.rawkode.academy/actions/move",
             json!({"payload": {"board": "open", "number": 1}}),
         )
         .await;

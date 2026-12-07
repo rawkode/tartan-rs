@@ -1,7 +1,7 @@
 /**
  * A typed client for the Tartan gateway's HTTP API, the sign-in routes the page itself calls,
  * and the extensions installed on repositories: the UI they contribute, and their renders,
- * actions and tools at `POST /-/api/orgs/{org}/repos/{repo}/extensions/{extension}/{call}/{name}`.
+ * actions and tools at `POST /-/api/tree/{group}/{repo}/-/extensions/{extension}/{call}/{name}`.
  * The client names no extension: what to call comes from the contributions listing.
  *
  * Requests carry the browser's session cookie (`credentials: "same-origin"`) and never an
@@ -33,6 +33,8 @@ import type {
 	RefSignature,
 	RepoInfo,
 	RepoSummary,
+	TreeChild,
+	TreeRepo,
 	RepoView,
 	Right,
 	SessionInfo,
@@ -168,7 +170,17 @@ export const createClient = (options: ClientOptions) => {
 		return parsed as T;
 	};
 
-	const repoPath = (org: string, repo: string) => `/-/api/orgs/${segment(org)}/repos/${segment(repo)}`;
+	/** A repository's node in the tree API; its resources follow `/-/` (see [`repoPath`]). */
+	const nodePath = (org: string, repo: string) => `/-/api/tree/${segment(org)}/${segment(repo)}`;
+	const repoPath = (org: string, repo: string) => `${nodePath(org, repo)}/-`;
+
+	/** A top-level group's children, from the tree API. */
+	const children = async (org: string, signal?: AbortSignal) =>
+		(await request<{ children?: TreeChild[] }>("GET", `/-/api/tree/${segment(org)}`, undefined, signal)).children ?? [];
+
+	/** A repository node as the views read it: its top-level group is its org. */
+	const asRepo = <T extends RepoInfo>(node: TreeRepo, org: string): T =>
+		({ ...node, org_id: node.parent_id, org_slug: org }) as unknown as T;
 
 	/** Calls an extension installed on a repository: tools and actions need `write`. */
 	const call = <T>(
@@ -327,16 +339,27 @@ export const createClient = (options: ClientOptions) => {
 			request<RefSignature[]>("GET", `${repoPath(org, repo)}/signatures`, undefined, signal),
 		configStatus: (org: string, repo: string, signal?: AbortSignal) =>
 			request<ConfigStatus>("GET", `${repoPath(org, repo)}/config/status`, undefined, signal),
-		listOrgs: (signal?: AbortSignal) => request<OrgSummary[]>("GET", "/-/api/orgs", undefined, signal),
-		createOrg: (slug: string) => request<OrgStatus>("POST", "/-/api/orgs", { slug }, undefined, "admin"),
+		/** The top-level groups. */
+		listOrgs: async (signal?: AbortSignal): Promise<OrgSummary[]> =>
+			((await request<{ children?: TreeChild[] }>("GET", "/-/api/tree", undefined, signal)).children ?? [])
+				.filter((child) => child.kind === "group")
+				.map(({ slug }) => ({ slug })),
+		createOrg: (slug: string) =>
+			request<OrgStatus>("POST", "/-/api/tree", { kind: "group", slug }, undefined, "admin"),
 		getOrg: (org: string, signal?: AbortSignal) =>
-			request<OrgStatus>("GET", `/-/api/orgs/${segment(org)}`, undefined, signal),
-		listRepos: (org: string, signal?: AbortSignal) =>
-			request<RepoSummary[]>("GET", `/-/api/orgs/${segment(org)}/repos`, undefined, signal),
-		createRepo: (org: string, slug: string) =>
-			request<RepoInfo>("POST", `/-/api/orgs/${segment(org)}/repos`, { slug }, undefined, "admin"),
-		getRepo: (org: string, repo: string, signal?: AbortSignal) =>
-			request<RepoView>("GET", repoPath(org, repo), undefined, signal),
+			request<OrgStatus>("GET", `/-/api/tree/${segment(org)}`, undefined, signal),
+		/** The repositories of a top-level group. */
+		listRepos: async (org: string, signal?: AbortSignal): Promise<RepoSummary[]> =>
+			(await children(org, signal))
+				.filter((child) => child.kind === "repo")
+				.map(({ slug, path, clone_url }) => ({ slug, path, clone_url: clone_url ?? "" })),
+		createRepo: async (org: string, slug: string) =>
+			asRepo<RepoInfo>(
+				await request<TreeRepo>("POST", `/-/api/tree/${segment(org)}`, { kind: "repo", slug }, undefined, "admin"),
+				org,
+			),
+		getRepo: async (org: string, repo: string, signal?: AbortSignal) =>
+			asRepo<RepoView>(await request<TreeRepo>("GET", nodePath(org, repo), undefined, signal), org),
 		listExtensions: (org: string, repo: string, signal?: AbortSignal) =>
 			request<Installation[]>("GET", `${repoPath(org, repo)}/extensions`, undefined, signal),
 		/** The UI the repository's enabled installations contribute, for this caller. */

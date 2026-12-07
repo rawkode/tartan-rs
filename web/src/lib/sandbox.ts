@@ -262,11 +262,16 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 	const route = async (method: string, path: string, url: URL, body: Input): Promise<Response> => {
 		const answered = account(method, path, url, body);
 		if (answered) return answered;
-		const parts = path.replace(/^\/-\/api\/?/, "").split("/").filter(Boolean).map(
-			decodeURIComponent,
-		);
-		const [orgsSeg, org, reposSeg, repo, extSeg, extension, call, name] = parts;
-		if (orgsSeg !== "orgs") return problem(404, `${path} not found`);
+		// The tree API: `/-/api/tree/<path>`, and a repository's resources after `/-/`. The sandbox
+		// holds top-level groups and their repositories.
+		const raw = path.replace(/^\/-\/api\/?/, "").split("/").filter(Boolean);
+		if (raw[0] !== "tree") return problem(404, `${path} not found`);
+		const separator = raw.indexOf("-", 1);
+		const node = (separator < 0 ? raw.slice(1) : raw.slice(1, separator)).map(decodeURIComponent);
+		const resource = separator < 0 ? [] : raw.slice(separator + 1).map(decodeURIComponent);
+		if (node.length > 2 || (separator >= 0 && node.length !== 2)) return problem(404, `${path} not found`);
+		const [org, repo] = node;
+		const [extSeg, extension, call, name] = resource;
 		// `render` and a reader's tool calls are read routes (the forge then runs only read tools).
 		const me = needs(
 			method === "GET" || (extSeg === "extensions" && (call === "render" || call === "tools"))
@@ -276,32 +281,44 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 				: "admin",
 		);
 		if (org === undefined) {
-			if (method === "GET") return json(200, [...state.orgs.keys()].sort().map((slug) => ({ slug })));
+			if (method === "GET") {
+				const children = [...state.orgs.keys()].sort().map((slug) => ({ kind: "group", slug, path: slug }));
+				return json(200, { children });
+			}
+			if (body.kind !== "group") throw new Refusal(400, "the sandbox holds groups at the top level");
 			const slug = checkSlug(body.slug);
 			let entry = state.orgs.get(slug);
 			if (!entry) {
 				entry = { id: newId("org"), repos: new Map() };
 				state.orgs.set(slug, entry);
 			}
-			return json(201, { id: entry.id, slug, pool: null });
+			return json(201, { kind: "group", id: entry.id, slug, path: slug, parent_id: "root", pool: null });
 		}
 		checkSlug(org);
 		const orgEntry = state.orgs.get(org);
-		if (!orgEntry) throw new Refusal(404, `org ${org} not found`);
-		if (reposSeg === undefined) return json(200, { id: orgEntry.id, slug: org, pool: null });
-		if (reposSeg !== "repos") return problem(404, `${path} not found`);
+		if (!orgEntry) throw new Refusal(404, `group ${org} not found`);
 		const cloneUrl = (slug: string) => `http://127.0.0.1:9200/${org}/${slug}.git`;
+		const repoNode = (slug: string) => ({
+			kind: "repo",
+			id: `${orgEntry.id}/${slug}`,
+			slug,
+			path: `${org}/${slug}`,
+			parent_id: orgEntry.id,
+			pool: null,
+			clone_url: cloneUrl(slug),
+			git_location: `${org}/${slug}`,
+		});
 		if (repo === undefined) {
 			if (method === "GET") {
-				return json(
-					200,
-					[...orgEntry.repos.keys()].sort().map((slug) => ({
-						slug,
-						path: `${org}/${slug}`,
-						clone_url: cloneUrl(slug),
-					})),
-				);
+				const children = [...orgEntry.repos.keys()].sort().map((slug) => ({
+					kind: "repo",
+					slug,
+					path: `${org}/${slug}`,
+					clone_url: cloneUrl(slug),
+				}));
+				return json(200, { kind: "group", id: orgEntry.id, slug: org, path: org, pool: null, children });
 			}
+			if (body.kind !== "repo") throw new Refusal(400, "the sandbox holds repositories in groups");
 			const slug = checkSlug(body.slug);
 			if (!orgEntry.repos.has(slug)) {
 				orgEntry.repos.set(slug, {
@@ -314,21 +331,14 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 					config: { applied: null, pending: null },
 				});
 			}
-			return json(201, {
-				id: `${orgEntry.id}/${slug}`,
-				org_id: orgEntry.id,
-				org_slug: org,
-				slug,
-				pool: null,
-				clone_url: cloneUrl(slug),
-			});
+			return json(201, repoNode(slug));
 		}
 		checkSlug(repo);
 		const repoEntry = orgEntry.repos.get(repo);
 		if (!repoEntry) throw new Refusal(404, `repository ${org}/${repo} not found`);
 		if (extSeg === "code") {
 			try {
-				const answer = answerCode(parts.slice(5), url.searchParams);
+				const answer = answerCode(resource.slice(1), url.searchParams);
 				return typeof answer === "string"
 					? new Response(answer, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } })
 					: json(200, answer);
@@ -358,17 +368,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			}
 			return json(200, result);
 		}
-		if (extSeg === undefined) {
-			return json(200, {
-				id: `${orgEntry.id}/${repo}`,
-				org_id: orgEntry.id,
-				org_slug: org,
-				slug: repo,
-				pool: null,
-				clone_url: cloneUrl(repo),
-				hosted_in: null,
-			});
-		}
+		if (extSeg === undefined) return json(200, { ...repoNode(repo), hosted_in: null });
 		const caller = { account: me.account, rights: me.rights };
 		if (extSeg === "contributions" && method === "GET") {
 			return json(200, (await hostOf(repoEntry, org, `${orgEntry.id}/${repo}`)).contributions(caller));
