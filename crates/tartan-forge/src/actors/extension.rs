@@ -193,11 +193,13 @@ pub struct CallTool {
     pub args: Value,
     /// The principal calling it.
     pub viewer: Caller,
-    /// The principal may only read: the call is refused unless the manifest declares the tool
-    /// `access: "read"`, and then it runs as a read-only call (no writes or effects; calls to
-    /// other installations are read-only too).
+    /// The principal's rights (`read`, `participate`, `write`, `admin`). The call is refused
+    /// unless the tool's declared `access` (`read`, `participate` or `write`; missing or unknown
+    /// is `write`) is within them. Someone who may only read runs a `read` tool read-only (no
+    /// writes or effects; calls to other installations are read-only too); every nested call
+    /// is checked against the same rights. The extension sees them in `slot-context.rights`.
     #[serde(default)]
-    pub read_only: bool,
+    pub rights: Vec<String>,
 }
 
 impl Action for CallTool {
@@ -246,7 +248,7 @@ pub struct Render {
     pub context: ViewContext,
     /// The principal viewing it.
     pub viewer: Caller,
-    /// The principal's rights (`read`, `write`, `admin`); the contribution's right must be
+    /// The principal's rights (`read`, `participate`, `write`, `admin`); the contribution's right must be
     /// among them.
     #[serde(default)]
     pub rights: Vec<String>,
@@ -435,7 +437,7 @@ impl Extension {
         loaded: &Loaded,
         viewer: &Caller,
     ) -> CallEnvironment {
-        let caller = self.caller(ctx, spec, loaded, viewer, false);
+        let caller = self.caller(ctx, spec, loaded, viewer, full_rights());
         CallEnvironment {
             sql: Arc::new(ActorSql(ctx.sql().clone())),
             config: spec.config.clone(),
@@ -445,15 +447,15 @@ impl Extension {
         }
     }
 
-    /// The installation's `calls` import acting for `viewer`; with `read_only`, every tool it
-    /// calls must be a read tool and runs read-only.
+    /// The installation's `calls` import acting for `viewer` with `rights`: every tool it calls
+    /// must declare access within them, and with only `read` runs read-only.
     fn caller(
         &self,
         ctx: &Ctx<Self>,
         spec: &InstallationSpec,
         loaded: &Loaded,
         viewer: &Caller,
-        read_only: bool,
+        rights: Vec<String>,
     ) -> Option<Arc<dyn ToolCaller>> {
         ctx.client().ok().map(|client| {
             Arc::new(InstallationCaller {
@@ -461,7 +463,7 @@ impl Extension {
                 repo_id: spec.repo_id.clone(),
                 allowed: loaded.package.manifest.raw["permissions"]["calls"].clone(),
                 viewer: viewer.clone(),
-                read_only,
+                rights,
             }) as Arc<dyn ToolCaller>
         })
     }
@@ -691,20 +693,33 @@ impl Handler<CallTool> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CallTool) -> Result<CallReply> {
         let _call = self.calls.lock().await;
         let (spec, loaded) = self.installed(&ctx).await?;
-        let context = slot_context(&spec, &action.viewer);
-        let outcome = if action.read_only {
-            if !declares_read_tool(&loaded.package.manifest.raw, &action.tool) {
-                return Ok(CallReply::Failed {
-                    kind: "denied".to_owned(),
-                    message: format!(
-                        "read-only: {} {} changes data; only forge owners can make changes \
-                         until membership exists",
-                        spec.extension_id, action.tool
-                    ),
-                });
-            }
-            let mut env = self.environment(&ctx, &spec, &loaded, &action.viewer);
-            env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, true);
+        let mut context = slot_context(&spec, &action.viewer);
+        grant(&mut context, &action.rights);
+        let level = Right::level(&action.rights);
+        let declared = declared_tool_access(&loaded.package.manifest.raw, &action.tool);
+        if declared > level {
+            let message = match level {
+                Right::Participate => format!(
+                    "{} {} is declared access {}: participants may call only participate \
+                     tools; only forge owners can make other changes",
+                    spec.extension_id,
+                    action.tool,
+                    declared.as_str()
+                ),
+                _ => format!(
+                    "read-only: {} {} changes data; only forge owners can make changes \
+                     until membership exists",
+                    spec.extension_id, action.tool
+                ),
+            };
+            return Ok(CallReply::Failed {
+                kind: "denied".to_owned(),
+                message,
+            });
+        }
+        let mut env = self.environment(&ctx, &spec, &loaded, &action.viewer);
+        env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, action.rights.clone());
+        let outcome = if level == Right::Read {
             loaded
                 .component
                 .call_read_tool(env, &action.tool, &action.args.to_string(), &context)
@@ -712,12 +727,7 @@ impl Handler<CallTool> for Extension {
         } else {
             loaded
                 .component
-                .call_tool(
-                    self.environment(&ctx, &spec, &loaded, &action.viewer),
-                    &action.tool,
-                    &action.args.to_string(),
-                    &context,
-                )
+                .call_tool(env, &action.tool, &action.args.to_string(), &context)
                 .await?
         };
         self.reply(&ctx, &spec, outcome).await
@@ -752,7 +762,7 @@ impl Handler<Render> for Extension {
             Err(reply) => return Ok(reply),
         };
         let mut env = self.environment(&ctx, &spec, &loaded, &action.viewer);
-        env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, true);
+        env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, read_rights());
         let outcome = loaded
             .component
             .render(env, &target.renderer, &context, &action.props.to_string())
@@ -810,14 +820,11 @@ impl Handler<Act> for Extension {
             Ok(context) => context,
             Err(reply) => return Ok(reply),
         };
+        let mut env = self.environment(&ctx, &spec, &loaded, &action.viewer);
+        env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, action.rights.clone());
         let outcome = loaded
             .component
-            .on_action(
-                self.environment(&ctx, &spec, &loaded, &action.viewer),
-                &action.action,
-                &action.payload.to_string(),
-                &context,
-            )
+            .on_action(env, &action.action, &action.payload.to_string(), &context)
             .await?;
         let reply = self.reply(&ctx, &spec, outcome).await?;
         Ok(checked_action_result(reply, contributes))
@@ -843,7 +850,7 @@ impl Handler<Badges> for Extension {
             Err(reply) => return Ok(reply),
         };
         let mut env = self.environment(&ctx, &spec, &loaded, &action.viewer);
-        env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, true);
+        env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, read_rights());
         let outcome = loaded.component.badges(env, &context).await?;
         Ok(match self.reply(&ctx, &spec, outcome).await? {
             CallReply::Ok(Value::Object(values)) => {
@@ -1025,6 +1032,21 @@ fn slot_context(spec: &InstallationSpec, viewer: &Caller) -> SlotContext {
     }
 }
 
+/// Gives `context` the caller's rights and, in `extra`, their role (design D4): `owner` for
+/// those who may write (only owners do), `participant`, or `reader`.
+fn grant(context: &mut SlotContext, rights: &[String]) {
+    context.rights = Right::set(rights)
+        .into_iter()
+        .map(|r| r.as_str().to_owned())
+        .collect();
+    let role = match Right::level(rights) {
+        Right::Write | Right::Admin => "owner",
+        Right::Participate => "participant",
+        Right::Read => "reader",
+    };
+    context.extra = Some(serde_json::json!({ "role": role }).to_string());
+}
+
 /// The context of a `render`, `on-action` or `badges` call for `target` (none: no view), from
 /// what the web says the view shows, keeping only what the target's slot provides: the page
 /// route's parameters, the ref, the path (which must match a `file.renderer` glob) and the
@@ -1037,10 +1059,7 @@ fn view_context(
     rights: &[String],
 ) -> Result<SlotContext, CallReply> {
     let mut context = slot_context(spec, viewer);
-    context.rights = Right::set(rights)
-        .into_iter()
-        .map(|r| r.as_str().to_owned())
-        .collect();
+    grant(&mut context, rights);
     let Some(target) = target else {
         return Ok(context);
     };
@@ -1132,15 +1151,25 @@ fn failed(error: ExtensionError) -> CallReply {
     }
 }
 
-/// Whether `manifest` declares `tool` with `access: "read"` (`contributes.tools`).
-fn declares_read_tool(manifest: &Value, tool: &str) -> bool {
+/// The access `manifest` declares for `tool` (`contributes.tools`): `read`, `participate` or
+/// `write`, which a tool it does not declare, or one with no or an unknown `access`, has.
+fn declared_tool_access(manifest: &Value, tool: &str) -> Right {
     manifest["contributes"]["tools"]
         .as_array()
-        .is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|t| t["name"] == tool && t["access"] == "read")
-        })
+        .and_then(|tools| tools.iter().find(|t| t["name"] == tool))
+        .map_or(Right::Write, Right::tool_access)
+}
+
+/// The rights of a call no person makes (events, timers, setup): every one.
+fn full_rights() -> Vec<String> {
+    ["read", "participate", "write", "admin"]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+/// The rights of a read-only call: renders and badges.
+fn read_rights() -> Vec<String> {
+    vec!["read".to_owned()]
 }
 
 /// Whether an extension-emitted event type is dot-separated lowercase tokens.
@@ -1165,8 +1194,8 @@ struct InstallationCaller {
     /// `permissions.calls`: extension id to the tools it may call.
     allowed: Value,
     viewer: Caller,
-    /// Whether the call it serves is a read-only tool call.
-    read_only: bool,
+    /// The rights of the call it serves, which every nested call is checked against.
+    rights: Vec<String>,
 }
 
 #[async_trait]
@@ -1228,7 +1257,7 @@ impl ToolCaller for InstallationCaller {
                 tool: tool.to_owned(),
                 args,
                 viewer: self.viewer.clone(),
-                read_only: self.read_only,
+                rights: self.rights.clone(),
             })
             .await?;
         Ok(match reply {
@@ -1395,6 +1424,7 @@ mod tests {
             vec![("board".to_owned(), "triage".to_owned())]
         );
         assert_eq!(context.rights, vec!["read".to_owned(), "write".to_owned()]);
+        assert_eq!(context.extra.as_deref(), Some(r#"{"role":"owner"}"#));
         assert_eq!(context.repo.as_deref(), Some("repo"));
         assert_eq!(context.git_ref, None, "repo.tab provides no ref");
         let missing = ViewContext {
