@@ -7,7 +7,7 @@
 import { computed, reactive, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import { css } from "styled-system/css";
-import { badge, button, card, field } from "styled-system/recipes";
+import { badge, button, card, field, kbd } from "styled-system/recipes";
 import AuthorDisplay from "../components/AuthorDisplay.vue";
 import MarkdownEditor from "../components/issues/MarkdownEditor.vue";
 import MarkdownView from "../components/issues/MarkdownView.vue";
@@ -15,10 +15,12 @@ import PropertyEditor from "../components/issues/PropertyEditor.vue";
 import PropertyValueView from "../components/issues/PropertyValueView.vue";
 import StateBadge from "../components/issues/StateBadge.vue";
 import Icon from "../components/ui/Icon.vue";
+import Id from "../components/ui/Id.vue";
+import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { hasRight, signedIn } from "../lib/account.ts";
-import { ApiError } from "../lib/api.ts";
+import { ApiError, isNotFound } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
 import { changedProperties, propertyTitle, validateAll } from "../lib/properties.ts";
 import { useRepo } from "../lib/repo-context.ts";
@@ -152,13 +154,13 @@ const onKeydown = (event: KeyboardEvent) => {
 
 const cardStyles = card();
 const styles = {
-	back: css({ display: "inline-flex", alignItems: "center", gap: "1.5", color: "fg.muted", fontSize: "sm", mb: "3", _hover: { color: "fg.default" } }),
+	back: css({ display: "inline-flex", alignItems: "center", gap: "1.5", color: "fg.muted", fontSize: "md", mb: "3", _hover: { color: "fg.default" } }),
 	head: css({ display: "grid", gap: "2", mb: "6", pb: "4", borderBottomWidth: "1px", borderColor: "border.default" }),
 	titleRow: css({ display: "flex", alignItems: "flex-start", gap: "3", flexWrap: "wrap" }),
-	title: css({ fontSize: "2xl", fontWeight: "semibold", letterSpacing: "-0.02em", lineHeight: "tight", flex: "1", minW: "60" }),
-	number: css({ color: "fg.subtle", fontWeight: "normal" }),
-	titleInput: css({ fontSize: "lg !important", h: "11 !important", fontWeight: "semibold" }),
-	meta: css({ display: "flex", gap: "2", alignItems: "center", flexWrap: "wrap", color: "fg.muted", fontSize: "sm" }),
+	title: css({ fontSize: "3xl", fontWeight: "semibold", letterSpacing: "-0.02em", flex: "1", minW: "60" }),
+	number: css({ fontWeight: "normal" }),
+	titleInput: css({ fontSize: "xl !important", h: "11 !important", fontWeight: "semibold" }),
+	meta: css({ display: "flex", gap: "2", alignItems: "center", flexWrap: "wrap", color: "fg.muted", fontSize: "md" }),
 	grid: css({
 		display: "grid",
 		gridTemplateColumns: { base: "1fr", lg: "minmax(0, 1fr) 320px" },
@@ -167,7 +169,7 @@ const styles = {
 	}),
 	stack: css({ display: "grid", gap: "4" }),
 	props: css({ display: "grid", gap: "4" }),
-	error: css({ fontSize: "xs", color: "danger.fg", mt: "1" }),
+	error: css({ fontSize: "sm", color: "danger.fg", mt: "1" }),
 	savebar: css({
 		position: "sticky",
 		bottom: "4",
@@ -185,9 +187,8 @@ const styles = {
 		borderRadius: "lg",
 		boxShadow: "lg",
 	}),
-	savebarText: css({ flex: 1, fontSize: "sm", color: "fg.muted", minW: "40" }),
-	kbd: css({ fontSize: "2xs", px: "1", borderWidth: "1px", borderColor: "border.default", borderRadius: "sm", bg: "bg.subtle" }),
-	none: css({ color: "fg.muted", fontSize: "sm" }),
+	savebarText: css({ flex: 1, fontSize: "md", color: "fg.muted", minW: "40" }),
+	none: css({ color: "fg.muted", fontSize: "md" }),
 	headerButtons: css({ display: "flex", gap: "2" }),
 };
 </script>
@@ -197,7 +198,13 @@ const styles = {
 		<Icon name="arrow-left" :size="14" /> All issues
 	</RouterLink>
 
-	<ProblemAlert v-if="issue.error.value" :error="issue.error.value" @retry="issue.reload()" />
+	<MissingNotice
+		v-if="isNotFound(issue.error.value)"
+		:what="`${org}/${repo}#${number}`"
+		:back="{ name: 'issues', params: { org, repo } }"
+		back-label="All issues"
+	/>
+	<ProblemAlert v-else-if="issue.error.value" :error="issue.error.value" @retry="issue.reload()" />
 	<Skeleton v-else-if="!issue.data.value" :rows="4" />
 	<div v-else @keydown="onKeydown">
 		<header :class="styles.head">
@@ -216,7 +223,7 @@ const styles = {
 					<p v-if="titleProblem" :class="styles.error">{{ titleProblem }}</p>
 				</div>
 				<h2 v-else :class="styles.title">
-					{{ draft.title }} <span :class="styles.number">#{{ issue.data.value.number }}</span>
+					{{ draft.title }} <Id :class="styles.number" :value="`#${issue.data.value.number}`" muted />
 				</h2>
 				<div :class="styles.headerButtons">
 					<button
@@ -245,7 +252,6 @@ const styles = {
 					<time :datetime="new Date(issue.data.value.createdAt).toISOString()" :title="absoluteTime(issue.data.value.createdAt)">{{ relativeTime(issue.data.value.createdAt) }}</time>
 				</span>
 				<span v-if="issue.data.value.project" :class="badge()">{{ issue.data.value.project }}</span>
-				<span :class="badge()" title="Issues' version of this issue; saves are checked against it">v{{ issue.data.value.version }}</span>
 			</div>
 		</header>
 
@@ -305,7 +311,7 @@ const styles = {
 			<button type="button" :class="button({ variant: 'solid', size: 'sm' })" @click="reloadLatest">Reload latest</button>
 		</div>
 		<div v-else-if="dirty && canWrite" :class="styles.savebar" role="region" aria-label="Unsaved changes">
-			<span :class="styles.savebarText">Unsaved changes <kbd :class="styles.kbd">Ctrl</kbd>+<kbd :class="styles.kbd">Enter</kbd> saves</span>
+			<span :class="styles.savebarText">Unsaved changes <kbd :class="kbd()">Ctrl</kbd> <kbd :class="kbd()">Enter</kbd> saves</span>
 			<button type="button" :class="button({ variant: 'ghost', size: 'sm' })" @click="reset(issue.data.value)">Discard</button>
 			<button type="button" :class="button({ variant: 'solid', size: 'sm' })" :disabled="!valid || saving" @click="save">
 				<Icon name="check" :size="14" /> {{ saving ? "Saving…" : "Save changes" }}
