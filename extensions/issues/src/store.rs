@@ -1,4 +1,4 @@
-//! The `issues` table (`migrations/`). Reads also run in the
+//! The `issues` and `comments` tables (`migrations/`). Reads also run in the
 //! read-only render; writes only from tools and the tab's action.
 
 use tartan_ext::sql::{self, params, Row, Value};
@@ -7,7 +7,7 @@ use tartan_ext::{effects, host};
 
 use tartan_ext::serde_json::{self, Map};
 
-use crate::issue::{Author, Change, Filter, Issue, NewIssue, State};
+use crate::issue::{Author, Change, Comment, Filter, Issue, NewIssue, State};
 
 const COLUMNS: &str =
 	"number, title, body, project, state, author_kind, author_id, on_behalf_of, created_at, updated_at, closed_at, properties, version";
@@ -106,15 +106,32 @@ pub fn get(number: u32) -> Result<Option<Issue>, Error> {
 	Ok(row.as_ref().and_then(issue))
 }
 
-/// The newest issues first, of one project when given.
+/// The newest issues first, of one project when given, and matching `search` when given: a
+/// number (`12` or `#12`) matches that issue, and any text the titles containing it, ignoring
+/// ASCII case.
 pub fn list(
 	filter: Filter,
 	project: Option<&str>,
+	search: Option<&str>,
 	before: Option<u32>,
 	limit: u32,
 ) -> Result<Vec<Issue>, Error> {
 	let mut conditions = Vec::new();
 	let mut bound = Vec::new();
+	if let Some(search) = search {
+		let escaped = search
+			.replace('\\', "\\\\")
+			.replace('%', "\\%")
+			.replace('_', "\\_");
+		match search.trim_start_matches('#').parse::<u32>() {
+			Ok(number) => {
+				conditions.push("(number = ? OR title LIKE ? ESCAPE '\\')");
+				bound.push(Value::from(number));
+			}
+			Err(_) => conditions.push("title LIKE ? ESCAPE '\\'"),
+		}
+		bound.push(Value::from(format!("%{escaped}%")));
+	}
 	if let Filter::Only(state) = filter {
 		conditions.push("state = ?");
 		bound.push(Value::from(state.as_str()));
@@ -138,6 +155,18 @@ pub fn list(
 		&bound,
 	)?;
 	Ok(rows.iter().filter_map(issue).collect())
+}
+
+/// The projects issues are filed against, in order.
+pub fn projects() -> Result<Vec<String>, Error> {
+	let rows = sql::query(
+		"SELECT DISTINCT project FROM issues WHERE project IS NOT NULL ORDER BY project",
+		&[],
+	)?;
+	Ok(rows
+		.iter()
+		.filter_map(|r| r.text("project").map(str::to_string))
+		.collect())
 }
 
 /// `(open, closed)`, of one project when given.
@@ -214,4 +243,69 @@ pub fn apply(number: u32, change: &Change) -> Result<Option<(Issue, bool)>, Erro
 	};
 	emit_snapshot("issue.updated", &updated)?;
 	Ok(Some((updated, true)))
+}
+
+fn comment_row(row: &Row) -> Option<Comment> {
+	Some(Comment {
+		id: u32::try_from(row.int("id")?).ok()?,
+		number: u32::try_from(row.int("number")?).ok()?,
+		body: row.text("body")?.to_string(),
+		author: Author {
+			kind: row.text("author_kind")?.to_string(),
+			id: row.text("author_id")?.to_string(),
+			on_behalf_of: row.text("on_behalf_of").map(str::to_string),
+		},
+		created_at: time(row, "created_at").unwrap_or(0),
+	})
+}
+
+/// Adds a comment to issue `number`, which the caller has found, and emits
+/// `x.issues.tartan.rawkode.academy.comment.created` without its body.
+pub fn comment(number: u32, body: &str, author: &Author) -> Result<Comment, Error> {
+	let at = host::now_ms();
+	sql::execute(
+		"INSERT INTO comments (number, body, author_kind, author_id, on_behalf_of, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+		&params![
+			number,
+			body,
+			author.kind.as_str(),
+			author.id.as_str(),
+			author.on_behalf_of.as_deref(),
+			at
+		],
+	)?;
+	let id = sql::first(
+		"SELECT MAX(id) AS id FROM comments WHERE number = ?",
+		&params![number],
+	)?
+	.and_then(|r| r.int("id"))
+	.and_then(|id| u32::try_from(id).ok())
+	.ok_or_else(|| Error::internal("no comment id"))?;
+	let created = Comment {
+		id,
+		number,
+		body: body.to_string(),
+		author: author.clone(),
+		created_at: at,
+	};
+	effects::emit(
+		"comment.created",
+		None,
+		&serde_json::json!({
+			"id": created.id,
+			"number": number,
+			"author": { "kind": author.kind, "id": author.id },
+			"created_at": at,
+		}),
+	)?;
+	Ok(created)
+}
+
+/// Issue `number`'s comments, oldest first, at most `limit`.
+pub fn comments(number: u32, limit: u32) -> Result<Vec<Comment>, Error> {
+	let rows = sql::query(
+		"SELECT id, number, body, author_kind, author_id, on_behalf_of, created_at FROM comments WHERE number = ? ORDER BY id LIMIT ?",
+		&params![number, limit],
+	)?;
+	Ok(rows.iter().filter_map(comment_row).collect())
 }

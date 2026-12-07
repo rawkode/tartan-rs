@@ -5,9 +5,9 @@ use rivetkit::TypedActorHandle;
 use rivetkit::TypedClientExt;
 use rivetkit::client::{Client, GetOrCreateOptions};
 
-use crate::actors::{EXTENSION, FORGE, ORG, REPO, SUBSCRIBER};
+use crate::actors::{EXTENSION, FORGE, GROUP, IDENTITY, INBOX, REPO, SUBSCRIBER};
 use crate::services::services;
-use crate::{Extension, Forge, Org, Repo, Subscriber};
+use crate::{Extension, Forge, Group, Identity, Inbox, Repo, Subscriber};
 
 /// The forge's single [`Forge`] actor.
 pub fn forge_handle(client: &Client) -> Result<TypedActorHandle<Forge>> {
@@ -15,14 +15,20 @@ pub fn forge_handle(client: &Client) -> Result<TypedActorHandle<Forge>> {
     client.get_or_create_typed::<Forge>(FORGE, [forge_id], GetOrCreateOptions::default())
 }
 
-/// The [`Org`] actor `org_id`, created in `pool` (the client's pool when `None`) if it does not
-/// exist yet.
-pub fn org_handle(
+/// The forge's single [`Identity`] actor. It always runs in the default pool.
+pub fn identity_handle(client: &Client) -> Result<TypedActorHandle<Identity>> {
+    let forge_id = services()?.forge_id.as_str();
+    client.get_or_create_typed::<Identity>(IDENTITY, [forge_id], GetOrCreateOptions::default())
+}
+
+/// The [`Group`] actor `group_id`, created in `pool` (the client's pool when `None`) if it does
+/// not exist yet.
+pub fn group_handle(
     client: &Client,
-    org_id: &str,
+    group_id: &str,
     pool: Option<String>,
-) -> Result<TypedActorHandle<Org>> {
-    client.get_or_create_typed::<Org>(ORG, [org_id], in_pool(pool))
+) -> Result<TypedActorHandle<Group>> {
+    client.get_or_create_typed::<Group>(GROUP, [group_id], in_pool(pool))
 }
 
 /// The [`Repo`] actor `repo_id`, created in `pool` if it does not exist yet.
@@ -52,6 +58,12 @@ pub fn subscriber_handle(client: &Client, name: &str) -> Result<TypedActorHandle
         [forge_id, name],
         GetOrCreateOptions::default(),
     )
+}
+
+/// The [`Inbox`] actor of this forge.
+pub fn inbox_handle(client: &Client) -> Result<TypedActorHandle<Inbox>> {
+    let forge_id = services()?.forge_id.as_str();
+    client.get_or_create_typed::<Inbox>(INBOX, [forge_id], GetOrCreateOptions::default())
 }
 
 fn in_pool(pool: Option<String>) -> GetOrCreateOptions {

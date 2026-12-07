@@ -17,7 +17,9 @@ use crate::actors::extension::DeliverEvents;
 use crate::actors::subscriber::Deliver;
 use crate::event_log::read;
 use crate::sql::{integer, param_integer, param_text};
-use crate::{ListRecipients, Recipient, extension_handle, subscriber_handle};
+use crate::{
+    EventPattern, ListRecipients, Recipient, extension_handle, inbox_handle, subscriber_handle,
+};
 
 /// The most events sent to a subscriber in one call.
 const BATCH: u32 = 100;
@@ -138,7 +140,9 @@ impl Outbox {
     }
 
     async fn deliver_to<A: Actor>(&self, ctx: &Ctx<A>, recipient: &Recipient) -> Result<()> {
+        let every: EventPattern = ">".parse()?;
         let pattern = match recipient {
+            Recipient::Inbox => &every,
             Recipient::Store { subscriber } => &subscriber.pattern,
             Recipient::Installation {
                 installation_id,
@@ -166,6 +170,16 @@ impl Outbox {
             if !matching.is_empty() {
                 let client = ctx.client()?;
                 match recipient {
+                    Recipient::Inbox => {
+                        inbox_handle(&client)?
+                            .send(Deliver {
+                                source: self.source.clone(),
+                                after: cursor,
+                                through: last,
+                                events: matching,
+                            })
+                            .await?;
+                    }
                     Recipient::Store { subscriber } => {
                         subscriber_handle(&client, subscriber.name.as_str())?
                             .send(Deliver {
@@ -240,4 +254,25 @@ pub(crate) enum SubscriberSource {
     Forge,
     /// This list; the forge actor passes its own.
     Known(Vec<Recipient>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Outbox;
+
+    #[test]
+    fn forge_wide_sources_never_reach_an_installation() {
+        // The identity actor never belongs to a repository, so no installation on any
+        // repository receives its events.
+        let identity = Outbox::new("identity".to_owned());
+        assert!(!identity.reaches("installation-1", "repo-1"));
+    }
+
+    #[test]
+    fn a_repository_reaches_its_own_installations_only() {
+        let repo = Outbox::new("repo:repo-1".to_owned());
+        repo.set_repo("repo-1".to_owned());
+        assert!(repo.reaches("installation-1", "repo-1"));
+        assert!(!repo.reaches("installation-2", "repo-2"));
+    }
 }

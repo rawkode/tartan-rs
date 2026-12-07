@@ -9,8 +9,8 @@ import { cueRegistry } from "./settings.ts";
 test("the module names the repository and pins the extension modules", () => {
 	const text = moduleCue("acme", "api");
 	expect(text).toContain('module: "tartan.example/acme/api"');
-	expect(text).toContain('"tartan.rawkode.academy/issues@v0": v: "v0.6.0"');
-	expect(text).toContain('"tartan.rawkode.academy/kanban@v0": v: "v0.3.0"');
+	expect(text).toContain('"tartan.rawkode.academy/issues@v0": v: "v0.7.0"');
+	expect(text).toContain('"tartan.rawkode.academy/kanban@v0": v: "v0.4.0"');
 });
 
 test("the configuration binds Kanban to the repository's Issues entry", () => {
@@ -29,6 +29,12 @@ test("the push uses the Git host token and the registry", () => {
 	expect(text).toContain("export CUE_REGISTRY=127.0.0.1:8080+insecure");
 	expect(text).toContain('git -c http.extraHeader="Authorization: Bearer tok" push origin HEAD:main');
 	expect(cueRegistry("https://forge.example.com")).toBe("forge.example.com");
+});
+
+test("without a Git host token the push uses the person's own access token", () => {
+	const text = pushCommands({ cloneUrl: "https://git.example.com/acme/api.git", repo: "api", registry: "r", gitToken: "" });
+	expect(text).toContain('git -c http.extraHeader="Authorization: Bearer $TARTAN_TOKEN" push origin HEAD:main\n');
+	expect(text).toContain("Settings, Access tokens");
 });
 
 // With CUE_BIN and CUE_REGISTRY pointing at a registry serving the types, Issues and Kanban

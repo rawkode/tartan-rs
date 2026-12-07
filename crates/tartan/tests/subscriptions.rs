@@ -27,7 +27,7 @@ fn install(ids: &[&str]) -> String {
 
 /// The `seen` tool of `extension` on `acme/<repo>`.
 fn seen_tool(repo: &str, extension: &str) -> String {
-    format!("/-/api/orgs/acme/repos/{repo}/extensions/{extension}/tools/seen")
+    format!("/-/api/tree/acme/{repo}/-/extensions/{extension}/tools/seen")
 }
 
 /// What `seen` returned: its rows.
@@ -49,10 +49,12 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
         .put("/-/api/subscribers/config", json!({"pattern": "config.*"}))
         .await;
     assert_eq!(status, 204);
-    forge.ok("/-/api/orgs", json!({"slug": "acme"})).await;
+    forge
+        .ok("/-/api/tree", json!({"kind": "group", "slug": "acme"}))
+        .await;
     for repo in ["api", "other"] {
         forge
-            .ok("/-/api/orgs/acme/repos", json!({"slug": repo}))
+            .ok("/-/api/tree/acme", json!({"kind": "repo", "slug": repo}))
             .await;
     }
     // The listener is the fixture under another id: it subscribes to what the fixture emits and
@@ -159,7 +161,7 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
 async fn call_seen(forge: &Forge, repo: &str) -> (u16, Value) {
     forge
         .post(
-            &format!("/-/api/orgs/acme/repos/api/extensions/{LISTENER}/tools/call"),
+            &format!("/-/api/tree/acme/api/-/extensions/{LISTENER}/tools/call"),
             json!({"extension": FIXTURE, "repo": repo, "tool": "seen", "args": {}}),
         )
         .await
@@ -168,7 +170,7 @@ async fn call_seen(forge: &Forge, repo: &str) -> (u16, Value) {
 /// With the fixture and the listener on `acme/api` and the fixture on `acme/other`.
 async fn calls_stay_in_the_callers_repository(forge: &Forge) {
     let id = |repo: &'static str| async move {
-        let (status, info) = forge.get(&format!("/-/api/orgs/acme/repos/{repo}")).await;
+        let (status, info) = forge.get(&format!("/-/api/tree/acme/{repo}")).await;
         assert_eq!(status, 200, "{info}");
         info["id"].as_str().expect("an id").to_owned()
     };
@@ -184,6 +186,60 @@ async fn calls_stay_in_the_callers_repository(forge: &Forge) {
         denied.to_string().contains("its own repository"),
         "{denied}"
     );
+}
+
+/// A participant may call the listener's `call` (declared `participate`), but the call it makes
+/// for them runs at their level: the fixture's `seen` is declared `write`, so the nested call is
+/// refused with `denied` (spec forge-access, design D4).
+async fn a_participants_call_stays_within_participate(forge: &Forge) {
+    use tartan_config::deployment::Readers;
+    let carol_did = forge
+        .identity
+        .devnet
+        .did("carol.test")
+        .await
+        .expect("carol");
+    let joining = forge
+        .gateway_participating(
+            Readers::Owners,
+            Readers::Listed(vec![carol_did.parse().expect("a DID")]),
+        )
+        .await;
+    let carol = common::sign_in(&joining, "carol.test", "/", None)
+        .await
+        .session();
+    let (status, info) = forge.get("/-/api/tree/acme/api").await;
+    assert_eq!(status, 200, "{info}");
+    let api = info["id"].as_str().expect("an id").to_owned();
+    let response = common::browser()
+        .post(format!(
+            "{joining}/-/api/tree/acme/api/-/extensions/{LISTENER}/tools/call"
+        ))
+        .header("cookie", format!("tartan_session={carol}"))
+        .header("origin", &joining)
+        .json(&json!({"extension": FIXTURE, "repo": api, "tool": "seen", "args": {}}))
+        .send()
+        .await
+        .expect("answers");
+    let status = response.status().as_u16();
+    let refusal: Value = response.json().await.unwrap_or_default();
+    assert_eq!(status, 403, "{refusal}");
+    assert!(
+        refusal
+            .to_string()
+            .contains("participants may call only participate tools"),
+        "{refusal}"
+    );
+    // Her own call of `seen` is refused the same way, before it reaches the fixture.
+    let response = common::browser()
+        .post(format!("{joining}{}", seen_tool("api", FIXTURE)))
+        .header("cookie", format!("tartan_session={carol}"))
+        .header("origin", &joining)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(response.status().as_u16(), 403);
 }
 
 async fn another_extension_on_the_repository_receives_its_events(forge: &Forge) {
@@ -241,7 +297,7 @@ async fn another_extension_on_the_repository_receives_its_events(forge: &Forge) 
             &["tartan.fixture@0.1.0", "tartan.listener@0.1.0"],
         )
         .await;
-    let (_, installations) = forge.get("/-/api/orgs/acme/repos/api/extensions").await;
+    let (_, installations) = forge.get("/-/api/tree/acme/api/-/extensions").await;
     let fixture_source = installations
         .as_array()
         .and_then(|list| list.iter().find(|i| i["extension_id"] == FIXTURE))
@@ -265,6 +321,7 @@ async fn another_extension_on_the_repository_receives_its_events(forge: &Forge) 
         )
         .await;
     calls_stay_in_the_callers_repository(forge).await;
+    a_participants_call_stays_within_participate(forge).await;
 
     let heard = rows(&heard["heard"]);
     assert!(

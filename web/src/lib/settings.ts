@@ -1,20 +1,25 @@
 /**
- * Per-browser settings, kept in `localStorage`: the gateway and Git host tokens, the theme,
- * the address `cue` reaches the gateway at, and whether to use the in-browser sandbox.
+ * Per-browser settings, kept in `localStorage`: the Git host token, the theme, the address
+ * `cue` reaches the gateway at, and whether to use the in-browser sandbox. The forge itself
+ * knows the browser by its session cookie, never by a token kept here.
  * Storage can be unavailable (private windows, blocked site data), so every access is guarded and
  * the defaults always work.
  */
 
 import { reactive, watch } from "vue";
+import { DEFAULT_PALETTE, PALETTES, type PaletteId } from "./palettes.ts";
 
 export type ThemePreference = "system" | "light" | "dark";
 
 export interface Settings {
-	/** The gateway's admin bearer token. */
-	token: string;
-	/** The Git host's token for pushes, shown in the onboarding commands. */
+	/**
+	 * The development Git host's token for pushes, shown in the onboarding commands. Only a
+	 * development build or the sandbox uses it; see [`gitHostToken`].
+	 */
 	gitToken: string;
 	theme: ThemePreference;
+	/** The colour palette: Rosé Pine unless chosen otherwise (see palettes.ts). */
+	palette: PaletteId;
 	/**
 	 * The gateway's address as `cue` on this machine reaches it. Empty means the
 	 * address the dev server forwards to, or this page's origin.
@@ -26,17 +31,15 @@ export interface Settings {
 	pollSeconds: number;
 }
 
-/** The gateway token `scripts/dev.sh` configures. */
-export const DEV_TOKEN = "dev-admin-token";
 /** The Git host token `scripts/dev.sh` configures for walgit. */
 export const DEV_GIT_TOKEN = "dev-git-host-token";
 
 const KEY = "tartan.settings.v1";
 
 export const defaultSettings = (): Settings => ({
-	token: DEV_TOKEN,
 	gitToken: DEV_GIT_TOKEN,
 	theme: "system",
+	palette: DEFAULT_PALETTE,
 	gatewayAddress: "",
 	sandbox: false,
 	pollSeconds: 4,
@@ -49,11 +52,11 @@ const load = (): Settings => {
 		if (!raw) return defaults;
 		const stored = JSON.parse(raw) as Partial<Settings>;
 		return {
-			token: typeof stored.token === "string" ? stored.token : defaults.token,
 			gitToken: typeof stored.gitToken === "string" ? stored.gitToken : defaults.gitToken,
 			theme: stored.theme === "light" || stored.theme === "dark" || stored.theme === "system"
 				? stored.theme
 				: defaults.theme,
+			palette: PALETTES.some((p) => p.id === stored.palette) ? stored.palette! : defaults.palette,
 			gatewayAddress: typeof stored.gatewayAddress === "string"
 				? stored.gatewayAddress
 				: defaults.gatewayAddress,
@@ -82,6 +85,16 @@ watch(
 	},
 	{ deep: true },
 );
+
+/**
+ * Whether this page offers the Git host token: only a development build, whose Git host is
+ * the one `scripts/dev.sh` runs, or the sandbox. A production forge's Git host has its own
+ * credentials, and this page never asks for them.
+ */
+export const gitTokenEnabled = (): boolean => import.meta.env.DEV || settings.sandbox;
+
+/** The Git host token the setup steps push with, or empty when this page offers none. */
+export const gitHostToken = (): string => (gitTokenEnabled() ? settings.gitToken : "");
 
 /** The gateway's origin for the command line: the setting, else the dev proxy's target. */
 export const gatewayOrigin = (): string => {

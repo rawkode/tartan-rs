@@ -119,10 +119,12 @@ async fn extensions_come_from_modules_and_pushed_configuration() {
         .put("/-/api/subscribers/audit", json!({"pattern": ">"}))
         .await;
     assert_eq!(status, 204);
-    forge.ok("/-/api/orgs", json!({"slug": "acme"})).await;
+    forge
+        .ok("/-/api/tree", json!({"kind": "group", "slug": "acme"}))
+        .await;
     for repo in ["api", "other"] {
         forge
-            .ok("/-/api/orgs/acme/repos", json!({"slug": repo}))
+            .ok("/-/api/tree/acme", json!({"kind": "repo", "slug": repo}))
             .await;
     }
 
@@ -286,7 +288,7 @@ async fn modules_are_synced_and_their_packages_registered(
     assert_eq!(status, 405);
     let (status, _) = forge
         .post(
-            "/-/api/orgs/acme/repos/api/extensions",
+            "/-/api/tree/acme/api/-/extensions",
             json!({"package": FIXTURE, "version": "0.1.0"}),
         )
         .await;
@@ -384,6 +386,162 @@ fn header(response: &reqwest::Response, name: &str) -> String {
         .to_owned()
 }
 
+/// The fixture contributes a tab, an issue panel, an admin settings section and a command
+/// through its manifest alone; the host lists them and renders them with the context their
+/// slots provide (spec: extension-contributions).
+async fn contributions_need_no_web_change(forge: &Forge) {
+    let (status, view) = forge.get("/-/api/tree/acme/api/-/contributions").await;
+    assert_eq!(status, 200, "{view}");
+    let fixture: Vec<&Value> = view["contributions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["extension"] == FIXTURE)
+        .collect();
+    let slots: Vec<(&str, &str)> = fixture
+        .iter()
+        .map(|c| {
+            (
+                c["id"].as_str().unwrap_or_default(),
+                c["slot"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        slots,
+        vec![
+            ("fixture", "repo.tab"),
+            ("issue-panel", "entity.panel:issue"),
+            ("toml-view", "file.renderer:*.toml"),
+            ("file-note", "file.decorator"),
+            ("change-panel", "change.panel"),
+            ("settings", "settings.repo"),
+        ]
+    );
+    assert_eq!(fixture[0]["title"], "Fixture");
+    assert_eq!(fixture[0]["render"], "home");
+    assert_eq!(fixture[0]["page"]["route"], ":tab?");
+    assert!(fixture[0]["badge"].is_number(), "{view}");
+    assert_eq!(view["commands"][0]["id"], "ping");
+    assert_eq!(view["commands"][0]["action"], "ping");
+
+    let base = format!("/-/api/tree/acme/api/-/extensions/{FIXTURE}");
+    let kv = |doc: &Value| -> std::collections::BTreeMap<String, Value> {
+        doc["root"]["children"][1]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                (
+                    item["k"].as_str().unwrap_or_default().to_owned(),
+                    item["v"].clone(),
+                )
+            })
+            .collect()
+    };
+    let home = forge
+        .ok(
+            &format!("{base}/render/fixture"),
+            json!({"route": "overview", "props": {"x": 1}, "path": "dropped"}),
+        )
+        .await;
+    let context = kv(&home);
+    assert_eq!(context["renderer"], "home");
+    assert_eq!(context["slot"], "repo.tab");
+    assert_eq!(context["contribution"], "home");
+    assert_eq!(context["route"], r#"{"tab":"overview"}"#);
+    assert_eq!(context["path"], Value::Null, "repo.tab provides no path");
+    assert_eq!(context["rights"], "read,participate,write,admin");
+    assert_eq!(context["props"], r#"{"x":1}"#);
+    let (status, _) = forge
+        .post(&format!("{base}/render/home"), json!({"route": "a/b"}))
+        .await;
+    assert_eq!(status, 404, "no such route");
+
+    let panel = forge
+        .ok(
+            &format!("{base}/render/issue-panel"),
+            json!({"entity": {"kind": "issue", "id": "7"}}),
+        )
+        .await;
+    assert_eq!(kv(&panel)["entity"], "issue:7");
+    let (status, _) = forge
+        .post(&format!("{base}/render/issue-panel"), json!({}))
+        .await;
+    assert_eq!(status, 400, "an entity panel needs its entity");
+
+    // The code pages' slots: a file renderer sees only the files its glob matches, a decorator
+    // every file, and a change panel the change.
+    let file = forge
+        .ok(
+            &format!("{base}/render/toml-view"),
+            json!({"ref": "0123abcd", "path": "crates/api/Cargo.toml"}),
+        )
+        .await;
+    assert_eq!(kv(&file)["slot"], "file.renderer:*.toml");
+    assert_eq!(kv(&file)["ref"], "0123abcd");
+    assert_eq!(kv(&file)["path"], "crates/api/Cargo.toml");
+    let (status, _) = forge
+        .post(
+            &format!("{base}/render/toml-view"),
+            json!({"ref": "0123abcd", "path": "README.md"}),
+        )
+        .await;
+    assert_eq!(status, 404, "the glob does not match README.md");
+    let note = forge
+        .ok(
+            &format!("{base}/render/file-note"),
+            json!({"ref": "0123abcd", "path": "README.md"}),
+        )
+        .await;
+    assert_eq!(kv(&note)["path"], "README.md");
+    let change = forge
+        .ok(
+            &format!("{base}/render/change-panel"),
+            json!({"ref": "0123abcd", "entity": {"kind": "change", "id": "zzzzyyyyxxxxwwwwvvvvuuuuttttssss"}}),
+        )
+        .await;
+    assert_eq!(
+        kv(&change)["entity"],
+        "change:zzzzyyyyxxxxwwwwvvvvuuuuttttssss"
+    );
+    let (status, _) = forge
+        .post(
+            &format!("{base}/render/change-panel"),
+            json!({"ref": "0123abcd"}),
+        )
+        .await;
+    assert_eq!(status, 400, "a change panel needs its change");
+    let (status, _) = forge
+        .post(&format!("{base}/render/fixture"), json!({"board": "x"}))
+        .await;
+    assert_eq!(
+        status, 400,
+        "a render body has props, route, ref, path and entity"
+    );
+
+    let pinged = forge
+        .ok(
+            &format!("{base}/actions/ping"),
+            json!({"payload": {"note": "hi"}, "contribution": "home"}),
+        )
+        .await;
+    assert_eq!(pinged["toast"]["text"], "hi (home)");
+    assert_eq!(pinged["invalidate"], json!(["home"]));
+    let (status, _) = forge
+        .post(
+            &format!("{base}/actions/ping"),
+            json!({"payload": {"bogus": 1}}),
+        )
+        .await;
+    assert_eq!(
+        status, 400,
+        "the payload is checked against the declared input"
+    );
+    let (status, _) = forge.post(&format!("{base}/actions/nope"), json!({})).await;
+    assert_eq!(status, 404, "an undeclared action");
+}
+
 async fn configuration_installs_and_configures(forge: &Forge) {
     // A push to main installs the fixture from plain CUE.
     forge
@@ -392,32 +550,33 @@ async fn configuration_installs_and_configures(forge: &Forge) {
     forge
         .until_installed("acme/api", &["tartan.fixture@0.1.0"])
         .await;
-    let tools = format!("/-/api/orgs/acme/repos/api/extensions/{FIXTURE}/tools");
+    let tools = format!("/-/api/tree/acme/api/-/extensions/{FIXTURE}/tools");
     let seen = forge.ok(&format!("{tools}/seen"), json!({})).await;
     assert!(seen["seen"].is_array(), "{seen}");
     let (status, _) = forge.post(&format!("{tools}/nope"), json!({})).await;
     assert_eq!(status, 404);
     let (status, _) = forge
         .post(
-            &format!("/-/api/orgs/acme/repos/api/extensions/{FIXTURE}/render/page"),
+            &format!("/-/api/tree/acme/api/-/extensions/{FIXTURE}/render/page"),
             json!({}),
         )
         .await;
     assert_eq!(status, 404);
+    contributions_need_no_web_change(forge).await;
     let (status, _) = forge
         .post(
-            &format!("/-/api/orgs/acme/repos/other/extensions/{FIXTURE}/tools/seen"),
+            &format!("/-/api/tree/acme/other/-/extensions/{FIXTURE}/tools/seen"),
             json!({}),
         )
         .await;
     assert_eq!(status, 404, "the other repository has no fixture");
     let (status, _) = forge
         .post(
-            &format!("/-/api/orgs/acme/extensions/{FIXTURE}/tools/seen"),
+            &format!("/-/api/tree/acme/-/extensions/{FIXTURE}/tools/seen"),
             json!({}),
         )
         .await;
-    assert_eq!(status, 404, "there are no org installations");
+    assert_eq!(status, 404, "a group has no installations");
 
     // A push to another branch applies nothing.
     forge

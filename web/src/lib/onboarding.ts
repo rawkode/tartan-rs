@@ -8,9 +8,9 @@
 
 /** The module versions the example pins. */
 export const MODULE_VERSIONS = {
-	types: "v0.1.0",
-	issues: "v0.6.0",
-	kanban: "v0.3.0",
+	types: "v0.2.0",
+	issues: "v0.7.0",
+	kanban: "v0.4.0",
 } as const;
 
 /** `cue.mod/module.cue` for a repository. */
@@ -78,6 +78,10 @@ export interface PushCommandsInput {
 	cloneUrl: string;
 	repo: string;
 	registry: string;
+	/**
+	 * The development Git host's token; empty pushes with the person's own access token, which
+	 * the forge checks and records as the pusher.
+	 */
 	gitToken: string;
 }
 
@@ -92,5 +96,10 @@ cue export . -e extensions
 
 git add cue.mod tartan.cue
 git commit -m "Configure Tartan"
-git -c http.extraHeader="Authorization: Bearer ${gitToken}" push origin HEAD:main
+${
+		gitToken
+			? `git -c http.extraHeader="Authorization: Bearer ${gitToken}" push origin HEAD:main`
+			: `# TARTAN_TOKEN: an access token with write, from Settings, Access tokens
+git -c http.extraHeader="Authorization: Bearer $TARTAN_TOKEN" push origin HEAD:main`
+	}
 `;

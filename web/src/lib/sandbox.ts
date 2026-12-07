@@ -1,50 +1,143 @@
 /**
- * An in-browser stand-in for the gateway: a `fetch` that answers the gateway's API, Issues'
- * tools and Kanban's tools from memory. It backs the client's tests and the sandbox setting,
- * which lets the interface be explored without a running forge. It follows the same wire
- * contract as the real gateway; it is not a second implementation of the extensions' rules
- * beyond what the interface needs to behave plausibly.
+ * An in-browser stand-in for the gateway: a `fetch` that answers the gateway's API (the
+ * caller, people, sessions, tokens, signatures) from memory, and the extension routes by
+ * running the real extensions' WebAssembly components in the browser (`sandbox/host.ts`). It
+ * backs the client's tests and the sandbox setting, which lets the interface be explored
+ * without a running forge. The caller is `state.me`, a signed-in owner by default, and the
+ * sandbox applies the gateway's rights to it (design D4): anonymous callers get 401, and a
+ * call needing a right the caller lacks gets 403. People are DIDs shown by handle.
  */
 
-import { isEmpty, optionTitle, validateValue } from "./properties.ts";
+import { answerActivity, answerCode, CodeMissing, sampleNotifications } from "./sandbox/code.ts";
+import {
+	ExtensionFailure,
+	type InstallSpec,
+	type RepositoryHost,
+	type SeedCall,
+	type SeedEvent,
+	startRepository,
+} from "./sandbox/host.ts";
+import type { Notification } from "./notifications.ts";
 import type {
-	BoardCell,
-	BoardColumn,
-	BoardLane,
-	BoardView,
-	Card,
-	CardGroup,
+	CommitSignature,
+	ConfigStatus,
 	Installation,
-	Issue,
-	IssueState,
+	Me,
+	PersonInfo,
 	PropertyDef,
 	PropertyValue,
+	RefSignature,
+	Right,
+	SessionInfo,
+	SignedInMe,
+	TokenInfo,
 } from "./types.ts";
 
-/** A board as a repository's Kanban settings define it, after CUE has checked it. */
-export interface SandboxBoard {
-	id: string;
-	name: string;
-	project?: string;
-	/** A select property and the chosen options, or the issue states. */
-	columns: { property: string; values: string[] } | "state";
-	/** A property name or `project`. */
-	lanes?: string;
-	group?: string;
-}
+/** The sample people, by handle: alice is the owner. */
+export const SAMPLE_PEOPLE = {
+	alice: "did:plc:a7lic3a7lic3a7lic3a7lic3",
+	bob: "did:plc:bobbybobbybobbybobbybobb",
+	carol: "did:plc:carolcarolcarolcarolcaro",
+} as const;
+
+/** The sample people's forge accounts, by handle. */
+export const SAMPLE_ACCOUNTS = {
+	alice: "acct_01jdzx3v6q8k9m2n4p5r7sa1ce",
+	bob: "acct_01jdzx3v6q8k9m2n4p5r7sb0bb",
+	carol: "acct_01jdzx3v6q8k9m2n4p5r7scar0",
+} as const;
+
+const sampleIdentities = (user: keyof typeof SAMPLE_PEOPLE): SignedInMe["identities"] => [
+	{ kind: "oidc", provider: "devnet", subject: user, email: `${user}@devnet.test`, linked_at: 0 },
+	{ kind: "atproto", did: SAMPLE_PEOPLE[user], handle: `${user}.test`, status: "active", linked_at: 0 },
+];
+
+/** The sandbox's owner, signed in with a browser session. */
+export const sampleOwner = (): SignedInMe => ({
+	account: SAMPLE_ACCOUNTS.alice,
+	name: "Alice",
+	did: SAMPLE_PEOPLE.alice,
+	handle: "alice.test",
+	identities: sampleIdentities("alice"),
+	owner: true,
+	kind: "browser",
+	rights: ["read", "participate", "write", "admin"],
+	dev_identity: true,
+});
+
+/** A signed-in person the forge's `readers` admits: read only. */
+export const sampleReader = (): SignedInMe => ({
+	account: SAMPLE_ACCOUNTS.bob,
+	name: "Bob",
+	did: SAMPLE_PEOPLE.bob,
+	handle: "bob.test",
+	identities: sampleIdentities("bob"),
+	owner: false,
+	kind: "browser",
+	rights: ["read"],
+	dev_identity: true,
+});
+
+/** A signed-in person the forge's `participants` admits: reads, opens issues and comments. */
+export const sampleParticipant = (): SignedInMe => ({
+	account: SAMPLE_ACCOUNTS.bob,
+	name: "Bob",
+	did: SAMPLE_PEOPLE.bob,
+	handle: "bob.test",
+	identities: sampleIdentities("bob"),
+	owner: false,
+	kind: "browser",
+	rights: ["read", "participate"],
+	dev_identity: true,
+});
 
 export interface SandboxRepo {
 	slug: string;
-	extensions: Installation[];
-	properties: PropertyDef[];
-	boards: SandboxBoard[];
-	/** Boards whose settings the extension could not use, with why. */
-	invalidBoards: { id: string; problem: string }[];
-	issues: Issue[];
+	/** What the repository's configuration installs, in order, with each installation's settings. */
+	installs: InstallSpec[];
+	/** Tool calls that set the installations' data up, made when they first start. */
+	seed: SeedCall[];
+	/** Events of the repository itself delivered after the seed calls, such as ref updates. */
+	events: SeedEvent[];
+	/** The running installations, started on first use. */
+	host?: Promise<RepositoryHost>;
+	/** Branch heads with their signature results. */
+	branches: RefSignature[];
+	/** Commit signature results, by commit id. */
+	commits: Map<string, CommitSignature>;
+	config: ConfigStatus;
 }
 
+/** A group of the sandbox's tree: its subgroups and repositories, by slug. */
+export interface SandboxGroup {
+	id: string;
+	groups: Map<string, SandboxGroup>;
+	repos: Map<string, SandboxRepo>;
+}
+
+/** A repository with nothing in it yet. */
+const emptyRepo = (slug: string): SandboxRepo => ({
+	slug,
+	installs: [],
+	seed: [],
+	events: [],
+	branches: [],
+	commits: new Map(),
+	config: { applied: null, pending: null },
+});
+
 export interface SandboxState {
-	orgs: Map<string, { id: string; repos: Map<string, SandboxRepo> }>;
+	/** The top-level groups (`orgs`) and repositories (`repos`). */
+	orgs: Map<string, SandboxGroup>;
+	repos: Map<string, SandboxRepo>;
+	/** The caller, as `GET /-/api/me` answers. */
+	me: Me;
+	/** What `GET /-/api/people` knows, by DID. */
+	people: Map<string, PersonInfo>;
+	sessions: SessionInfo[];
+	tokens: TokenInfo[];
+	/** The caller's notifications, oldest first. */
+	notifications: Notification[];
 }
 
 const json = (status: number, body: unknown): Response =>
@@ -80,291 +173,16 @@ const checkSlug = (slug: unknown): string => {
 let counter = 0;
 const newId = (prefix: string) => `${prefix}-${(++counter).toString(36).padStart(6, "0")}`;
 
-// ---------------------------------------------------------------------------------------------
-// Issues
-
-const snapshot = (issue: Issue): Issue => {
-	const { body: _body, ...rest } = issue;
-	return { ...rest, properties: { ...issue.properties } };
-};
-
-const checkProperties = (repo: SandboxRepo, values: unknown): Record<string, PropertyValue> => {
-	if (values === undefined) return {};
-	if (typeof values !== "object" || values === null || Array.isArray(values)) {
-		throw invalid("properties must be an object");
-	}
-	const checked: Record<string, PropertyValue> = {};
-	for (const [name, value] of Object.entries(values as Record<string, PropertyValue>)) {
-		const def = repo.properties.find((d) => d.name === name);
-		if (!def) throw invalid(`unknown property ${name}`);
-		const why = validateValue(def, value);
-		if (why) throw invalid(`${name}: ${why}`);
-		checked[name] = value;
-	}
-	return checked;
-};
-
-const issueByNumber = (repo: SandboxRepo, number: unknown): Issue => {
-	const issue = repo.issues.find((i) => i.number === number);
-	if (!issue) throw notFound(`issue ${String(number)}`);
-	return issue;
-};
-
-const applyProperties = (issue: Issue, changes: Record<string, PropertyValue>): void => {
-	for (const [name, value] of Object.entries(changes)) {
-		if (isEmpty(value)) delete issue.properties[name];
-		else issue.properties[name] = value;
-	}
-};
-
-const setState = (issue: Issue, state: IssueState, at: number): boolean => {
-	if (issue.state === state) return false;
-	issue.state = state;
-	issue.closedAt = state === "closed" ? at : null;
-	return true;
-};
-
 type Input = Record<string, unknown>;
 
-const issuesTool = (repo: SandboxRepo, name: string, input: Input): unknown => {
-	const now = Date.now();
-	switch (name) {
-		case "list": {
-			const state = (input.state as string | undefined) ?? "open";
-			const limit = (input.limit as number | undefined) ?? 30;
-			const project = input.project as string | undefined;
-			const before = input.before as number | undefined;
-			const inProject = repo.issues.filter((i) => !project || i.project === project);
-			const matching = inProject
-				.filter((i) => state === "all" || i.state === state)
-				.filter((i) => before === undefined || i.number < before)
-				.sort((a, b) => b.number - a.number);
-			const page = matching.slice(0, limit);
-			return {
-				state,
-				project: project ?? null,
-				issues: page.map(snapshot),
-				open: inProject.filter((i) => i.state === "open").length,
-				closed: inProject.filter((i) => i.state === "closed").length,
-				properties: repo.properties,
-				nextBefore: matching.length > limit ? page.at(-1)?.number ?? null : null,
-			};
-		}
-		case "get":
-			return { issue: { ...issueByNumber(repo, input.number) } };
-		case "properties":
-			return { properties: repo.properties };
-		case "create": {
-			const title = typeof input.title === "string" ? input.title.trim() : "";
-			if (title.length === 0 || title.length > 200) throw invalid("title must be 1 to 200 characters");
-			const values = checkProperties(repo, input.properties);
-			const defaults: Record<string, PropertyValue> = {};
-			for (const def of repo.properties) {
-				if (def.default !== undefined) defaults[def.name] = def.default;
-			}
-			const issue: Issue = {
-				number: repo.issues.reduce((max, i) => Math.max(max, i.number), 0) + 1,
-				title,
-				project: typeof input.project === "string" ? input.project : null,
-				state: "open",
-				author: { kind: "user", id: "admin" },
-				createdAt: now,
-				updatedAt: now,
-				closedAt: null,
-				properties: {},
-				version: 1,
-				body: typeof input.body === "string" ? input.body : "",
-			};
-			applyProperties(issue, { ...defaults, ...values });
-			repo.issues.push(issue);
-			return { issue: { ...issue } };
-		}
-		case "update": {
-			const issue = issueByNumber(repo, input.number);
-			if (input.expectedVersion !== undefined && input.expectedVersion !== issue.version) {
-				throw new Refusal(
-					409,
-					`issue ${issue.number} is at version ${issue.version}, not ${String(input.expectedVersion)}`,
-					"conflict",
-				);
-			}
-			const changes = checkProperties(repo, input.properties);
-			let changed = false;
-			if (typeof input.title === "string" && input.title !== issue.title) {
-				if (input.title.trim().length === 0) throw invalid("title must not be empty");
-				issue.title = input.title;
-				changed = true;
-			}
-			if (typeof input.body === "string" && input.body !== issue.body) {
-				issue.body = input.body;
-				changed = true;
-			}
-			if (Object.keys(changes).length > 0) {
-				applyProperties(issue, changes);
-				changed = true;
-			}
-			if (input.state === "open" || input.state === "closed") {
-				changed = setState(issue, input.state, now) || changed;
-			}
-			if (changed) {
-				issue.version += 1;
-				issue.updatedAt = now;
-			}
-			return { issue: snapshot(issue), changed };
-		}
-		case "close":
-		case "reopen": {
-			const issue = issueByNumber(repo, input.number);
-			const changed = setState(issue, name === "close" ? "closed" : "open", now);
-			if (changed) {
-				issue.version += 1;
-				issue.updatedAt = now;
-			}
-			return { issue: snapshot(issue), changed };
-		}
-		default:
-			throw notFound(`tool ${name} of extension issues.tartan.rawkode.academy`);
-	}
-};
-
-// ---------------------------------------------------------------------------------------------
-// Kanban
-
-const toCard = (issue: Issue): Card => ({
-	number: issue.number,
-	title: issue.title,
-	state: issue.state,
-	project: issue.project,
-	properties: { ...issue.properties },
-	version: issue.version,
-});
-
-/** A dimension's values for a card: `[null]` when it has none. */
-const valuesOf = (issue: Issue, by: string): (string | null)[] => {
-	const raw = by === "project" ? issue.project : issue.properties[by];
-	if (Array.isArray(raw)) return raw.length > 0 ? raw : [null];
-	return isEmpty(raw ?? null) ? [null] : [String(raw)];
-};
-
-/** The ordered values of a lane or group dimension, with titles, before "None". */
-const dimension = (repo: SandboxRepo, by: string, issues: Issue[]) => {
-	const def = repo.properties.find((d) => d.name === by);
-	const values = def?.options ??
-		[...new Set(issues.flatMap((i) => valuesOf(i, by)).filter((v): v is string => v !== null))]
-			.sort();
-	return values.map((value) => ({ value, title: def ? optionTitle(def, value) : value }));
-};
-
-const renderBoard = (repo: SandboxRepo, board: SandboxBoard): BoardView => {
-	const issues = repo.issues.filter((i) => !board.project || i.project === board.project);
-	const columnDef = board.columns === "state"
-		? undefined
-		: repo.properties.find((d) => d.name === (board.columns as { property: string }).property);
-	const columns: BoardColumn[] = board.columns === "state"
-		? [{ value: "open", title: "Open" }, { value: "closed", title: "Closed" }]
-		: board.columns.values.map((value) => ({
-			value,
-			title: columnDef ? optionTitle(columnDef, value) : value,
-		}));
-	const columnFor = (issue: Issue): string | null => {
-		if (board.columns === "state") return issue.state;
-		const raw = issue.properties[board.columns.property];
-		if (isEmpty(raw ?? null)) return columns[0]?.value ?? null;
-		const value = String(raw);
-		return columns.some((c) => c.value === value) ? value : null;
-	};
-	const placed = issues.filter((i) => columnFor(i) !== null);
-	const unplaced = issues.filter((i) => columnFor(i) === null).map(toCard);
-
-	const laneValues: { value: string | null; title: string }[] = board.lanes
-		? [...dimension(repo, board.lanes, placed), { value: null, title: "None" }]
-		: [{ value: null, title: "" }];
-	const lanes: BoardLane[] = laneValues
-		.map(({ value, title }): BoardLane => {
-			const inLane = board.lanes
-				? placed.filter((i) => valuesOf(i, board.lanes!).includes(value))
-				: placed;
-			const cells: BoardCell[] = columns.map((column) => {
-				const inCell = inLane.filter((i) => columnFor(i) === column.value);
-				let groups: CardGroup[];
-				if (!board.group) {
-					groups = [{ value: null, title: "", cards: inCell.map(toCard) }];
-				} else {
-					const by = board.group;
-					groups = [...dimension(repo, by, placed), { value: null, title: "None" }]
-						.map((g) => ({
-							value: g.value,
-							title: g.title,
-							cards: inCell.filter((i) => valuesOf(i, by).includes(g.value)).map(toCard),
-						}))
-						.filter((g) => g.cards.length > 0);
-				}
-				return { column: column.value, groups };
-			});
-			return { value, title, cells };
-		})
-		// The "None" lane appears only when a card has no value for the lanes' property.
-		.filter((lane, _index, all) =>
-			lane.value !== null || all.length === 1 ||
-			lane.cells.some((c) => c.groups.some((g) => g.cards.length > 0))
-		);
-	return {
-		board: {
-			id: board.id,
-			name: board.name,
-			project: board.project ?? null,
-			columns,
-			lanes: board.lanes ? { by: board.lanes } : null,
-			group: board.group ? { by: board.group } : null,
-		},
-		lanes,
-		unplaced,
-	};
-};
-
-const kanbanTool = (repo: SandboxRepo, name: string, input: Input): unknown => {
-	switch (name) {
-		case "list_boards":
-			return {
-				boards: repo.boards.map((b) => ({ id: b.id, name: b.name, project: b.project ?? null })),
-				invalid: repo.invalidBoards,
-			};
-		case "board": {
-			const board = repo.boards.find((b) => b.id === input.board);
-			if (!board) throw notFound(`board ${String(input.board)}`);
-			return renderBoard(repo, board);
-		}
-		case "move": {
-			const board = repo.boards.find((b) => b.id === input.board);
-			if (!board) throw notFound(`board ${String(input.board)}`);
-			const issue = issueByNumber(repo, input.number);
-			if (board.project && issue.project !== board.project) {
-				throw notFound(`issue ${issue.number} on board ${board.id}`);
-			}
-			const column = String(input.column);
-			if (board.columns === "state") {
-				if (column !== "open" && column !== "closed") throw invalid(`no column ${column}`);
-				issuesTool(repo, "update", { number: issue.number, state: column });
-			} else {
-				if (!board.columns.values.includes(column)) throw invalid(`no column ${column}`);
-				issuesTool(repo, "update", {
-					number: issue.number,
-					properties: { [board.columns.property]: column },
-				});
-			}
-			return { card: toCard(issue) };
-		}
-		default:
-			throw notFound(`tool ${name} of extension kanban.tartan.rawkode.academy`);
-	}
-};
+/** The repository's running installations, started (and seeded) on first use. */
+const hostOf = (repo: SandboxRepo, org: string, repoId: string): Promise<RepositoryHost> =>
+	repo.host ??= startRepository(repoId, org ? `${org}/${repo.slug}` : repo.slug, repo.installs, repo.seed, repo.events);
 
 // ---------------------------------------------------------------------------------------------
 // Routing
 
 export interface SandboxOptions {
-	/** The bearer token requests must carry. */
-	token?: string;
 	/** Delay before answering, in milliseconds, so loading states show. */
 	latencyMs?: number;
 	state?: SandboxState;
@@ -373,86 +191,347 @@ export interface SandboxOptions {
 /** A `fetch` answering the gateway's API from memory. */
 export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch => {
 	const state = options.state ?? sampleState();
-	const token = options.token ?? "dev-admin-token";
 
-	const route = (method: string, path: string, body: Input): Response => {
-		const parts = path.replace(/^\/-\/api\/?/, "").split("/").filter(Boolean).map(
-			decodeURIComponent,
-		);
-		const [orgsSeg, org, reposSeg, repo, extSeg, extension, call, name] = parts;
-		if (orgsSeg !== "orgs") return problem(404, `${path} not found`);
-		if (org === undefined) {
-			if (method === "GET") return json(200, [...state.orgs.keys()].sort().map((slug) => ({ slug })));
-			const slug = checkSlug(body.slug);
-			let entry = state.orgs.get(slug);
-			if (!entry) {
-				entry = { id: newId("org"), repos: new Map() };
-				state.orgs.set(slug, entry);
-			}
-			return json(201, { id: entry.id, slug, pool: null });
+	const signedIn = () => (state.me.anonymous ? null : state.me);
+	const needs = (right: Right) => {
+		const me = signedIn();
+		if (!me) throw new Refusal(401, "unauthorized");
+		if (!me.rights.includes(right)) throw new Refusal(403, `this needs the ${right} right`);
+		return me;
+	};
+
+	const account = (method: string, path: string, url: URL, body: Input): Response | null => {
+		if (path === "/-/api/me") return json(200, state.me);
+		if (path === "/-/auth/providers") {
+			return json(200, { providers: [{ id: "devnet", name: "Devnet" }], atproto_link: true });
 		}
-		checkSlug(org);
-		const orgEntry = state.orgs.get(org);
-		if (!orgEntry) throw new Refusal(404, `org ${org} not found`);
-		if (reposSeg === undefined) return json(200, { id: orgEntry.id, slug: org, pool: null });
-		if (reposSeg !== "repos") return problem(404, `${path} not found`);
-		const cloneUrl = (slug: string) => `http://127.0.0.1:9200/${org}/${slug}.git`;
-		if (repo === undefined) {
-			if (method === "GET") {
-				return json(
-					200,
-					[...orgEntry.repos.keys()].sort().map((slug) => ({
-						slug,
-						path: `${org}/${slug}`,
-						clone_url: cloneUrl(slug),
-					})),
-				);
+		if (path === "/-/api/me/identities/atproto" && method === "DELETE") {
+			const me = signedIn();
+			if (!me) throw new Refusal(401, "unauthorized");
+			if (!me.did) throw notFound("a linked ATProto identity");
+			me.did = null;
+			me.handle = null;
+			me.identities = me.identities.filter((identity) => identity.kind !== "atproto");
+			return json(204, undefined);
+		}
+		if (path === "/-/auth/logout" && method === "POST") return json(204, undefined);
+		if (path === "/-/auth/outcome") return problem(404, "no such outcome");
+		if (path === "/-/auth/cli/approve" && method === "POST") {
+			if (!signedIn()) throw new Refusal(401, "unauthorized");
+			return json(200, { redirect: `http://127.0.0.1:${String(body.port)}/forge?code=sandbox&state=${String(body.state)}` });
+		}
+		if (path === "/-/api/notifications" || path === "/-/api/notifications/read") {
+			if (!signedIn()) throw new Refusal(401, "unauthorized");
+			const unread = () => state.notifications.filter((n) => !n.read).length;
+			if (method === "POST") {
+				const ns = Array.isArray(body.ns) ? new Set(body.ns as number[]) : undefined;
+				let marked = 0;
+				for (const n of state.notifications) {
+					if (!n.read && (!ns || ns.has(n.n))) {
+						n.read = true;
+						marked++;
+					}
+				}
+				return json(200, { marked, unread: unread() });
 			}
-			const slug = checkSlug(body.slug);
-			if (!orgEntry.repos.has(slug)) {
-				orgEntry.repos.set(slug, {
+			const before = Number(url.searchParams.get("before") ?? Number.POSITIVE_INFINITY);
+			const n = Math.min(Math.max(Number(url.searchParams.get("n") ?? 30), 1), 100);
+			const onlyUnread = url.searchParams.get("unread") === "true";
+			const older = state.notifications
+				.filter((x) => x.n < before && (!onlyUnread || !x.read))
+				.reverse();
+			return json(200, { notifications: older.slice(0, n), more: older.length > n, unread: unread() });
+		}
+		if (path === "/-/api/sessions") {
+			if (!signedIn()) throw new Refusal(401, "unauthorized");
+			return json(200, state.sessions);
+		}
+		const session = path.match(/^\/-\/api\/sessions\/(.+)$/);
+		if (session && method === "DELETE") {
+			const id = decodeURIComponent(session[1]!);
+			const index = state.sessions.findIndex((s) => s.id === id || (id === "current" && s.current));
+			if (index < 0) throw notFound(`session ${id}`);
+			state.sessions.splice(index, 1);
+			return json(204, undefined);
+		}
+		if (path === "/-/api/tokens") {
+			const me = signedIn();
+			if (!me) throw new Refusal(401, "unauthorized");
+			if (me.rights.length === 0) throw new Refusal(403, "this forge is private");
+			if (method === "GET") return json(200, state.tokens.filter((t) => t.account === me.account));
+			const scopes = body.scopes as Right[];
+			const now = Date.now();
+			const token: TokenInfo = {
+				id: newId("tok"),
+				account: me.account,
+				name: String(body.name ?? ""),
+				scopes,
+				repos: (body.repos as string[] | null) ?? null,
+				created_at: now,
+				expires_at: now + Number(body.expires_in_days ?? 30) * 86_400_000,
+				last_used_at: null,
+				revoked_at: null,
+				revoked_by: null,
+			};
+			if (!token.name.trim()) throw invalid("a token needs a name");
+			if (!Array.isArray(scopes) || scopes.length === 0) throw invalid("a token needs a scope");
+			state.tokens.push(token);
+			const secret = `tartan_pat_${"S".repeat(43)}`;
+			return json(201, { token, secret });
+		}
+		const token = path.match(/^\/-\/api\/tokens\/(.+)$/);
+		if (token && method === "DELETE") {
+			const found = state.tokens.find((t) => t.id === decodeURIComponent(token[1]!));
+			if (!found) throw notFound("token");
+			found.revoked_at = Date.now();
+			found.revoked_by = signedIn()?.account ?? null;
+			return json(204, undefined);
+		}
+		if (path === "/-/api/people" && method === "GET") {
+			needs("read");
+			const answer: Record<string, PersonInfo | null> = {};
+			for (const did of url.searchParams.getAll("did")) answer[did] = state.people.get(did) ?? null;
+			for (const id of url.searchParams.getAll("account")) {
+				const user = (Object.keys(SAMPLE_ACCOUNTS) as (keyof typeof SAMPLE_ACCOUNTS)[]).find(
+					(name) => SAMPLE_ACCOUNTS[name] === id,
+				);
+				answer[id] = user
+					? { name: user[0]!.toUpperCase() + user.slice(1), did: SAMPLE_PEOPLE[user], handle: `${user}.test` }
+					: null;
+			}
+			return json(200, answer);
+		}
+		if (path === "/-/api/people/resolve" && method === "POST") {
+			needs("read");
+			const handle = String(body.handle ?? "").trim().replace(/^@/, "").toLowerCase();
+			for (const [did, person] of state.people) {
+				if (person.handle === handle) {
+					const user = (Object.keys(SAMPLE_PEOPLE) as (keyof typeof SAMPLE_PEOPLE)[]).find(
+						(name) => SAMPLE_PEOPLE[name] === did,
+					);
+					return json(200, { did, handle, account: user ? SAMPLE_ACCOUNTS[user] : null });
+				}
+			}
+			throw notFound(`handle ${handle}`);
+		}
+		return null;
+	};
+
+	const route = async (method: string, path: string, url: URL, body: Input): Promise<Response> => {
+		const answered = account(method, path, url, body);
+		if (answered) return answered;
+		// The tree API: `/-/api/tree/<path>`, and a repository's resources after `/-/`, over the
+		// sandbox's tree of groups and repositories.
+		const raw = path.replace(/^\/-\/api\/?/, "").split("/").filter(Boolean);
+		if (raw[0] !== "tree") return problem(404, `${path} not found`);
+		const separator = raw.indexOf("-", 1);
+		const node = (separator < 0 ? raw.slice(1) : raw.slice(1, separator)).map(decodeURIComponent);
+		const resource = separator < 0 ? [] : raw.slice(separator + 1).map(decodeURIComponent);
+		const [extSeg, extension, call, name] = resource;
+		// `render` and a reader's tool calls are read routes (the forge then runs only read tools).
+		const me = needs(
+			method === "GET" || (extSeg === "extensions" && (call === "render" || call === "tools"))
+				? "read"
+				: extSeg === "extensions"
+				? "write"
+				: "admin",
+		);
+		// Walks the path: every segment but the last names a group.
+		const root: SandboxGroup = { id: "root", groups: state.orgs, repos: state.repos };
+		let group = root;
+		const walked: string[] = [];
+		for (const slug of node.slice(0, -1)) {
+			checkSlug(slug);
+			walked.push(slug);
+			const next = group.groups.get(slug);
+			if (!next) throw new Refusal(404, `${walked.join("/")} not found`);
+			group = next;
+		}
+		const last = node.at(-1);
+		if (last !== undefined) checkSlug(last);
+		const pathOf = (slug: string) => [...walked, slug].join("/");
+		const cloneUrl = (path: string) => `http://127.0.0.1:9200/${path}.git`;
+		// Open issues as the forge rolls them up: a repository's from its installations' issue
+		// snapshots (starting them), a group's summed over everything under it.
+		const repoOpen = async (of: SandboxGroup, base: string[], slug: string): Promise<number> => {
+			const entry = of.repos.get(slug);
+			if (!entry || entry.installs.length === 0) return 0;
+			try {
+				return (await hostOf(entry, base.join("/"), `${of.id}/${slug}`)).openIssues;
+			} catch {
+				return 0;
+			}
+		};
+		const groupOpen = async (of: SandboxGroup, base: string[]): Promise<number> => {
+			let open = 0;
+			for (const slug of of.repos.keys()) open += await repoOpen(of, base, slug);
+			for (const [slug, sub] of of.groups) open += await groupOpen(sub, [...base, slug]);
+			return open;
+		};
+		const childrenOf = async (of: SandboxGroup, base: string[]) => [
+			...(await Promise.all(
+				[...of.groups.keys()].sort().map(async (slug) => ({
+					kind: "group",
 					slug,
-					extensions: [],
-					properties: [],
-					boards: [],
-					invalidBoards: [],
-					issues: [],
+					path: [...base, slug].join("/"),
+					open_issues: await groupOpen(of.groups.get(slug)!, [...base, slug]),
+				})),
+			)),
+			...(await Promise.all(
+				[...of.repos.keys()].sort().map(async (slug) => ({
+					kind: "repo",
+					slug,
+					path: [...base, slug].join("/"),
+					clone_url: cloneUrl([...base, slug].join("/")),
+					open_issues: await repoOpen(of, base, slug),
+				})),
+			)),
+		];
+		const repoNode = (parent: SandboxGroup, slug: string) => ({
+			kind: "repo",
+			id: `${parent.id}/${slug}`,
+			slug,
+			path: pathOf(slug),
+			parent_id: parent.id,
+			pool: null,
+			clone_url: cloneUrl(pathOf(slug)),
+			git_location: pathOf(slug),
+		});
+		const create = (parent: SandboxGroup, base: string[]) => {
+			const slug = checkSlug(body.slug);
+			const path = [...base, slug].join("/");
+			if (parent.groups.has(slug) || parent.repos.has(slug)) throw new Refusal(409, `${path} already exists`);
+			if (body.kind === "group") {
+				const made: SandboxGroup = { id: newId("grp"), groups: new Map(), repos: new Map() };
+				parent.groups.set(slug, made);
+				return json(201, { kind: "group", id: made.id, slug, path, parent_id: parent.id, pool: null });
+			}
+			if (body.kind !== "repo") throw new Refusal(400, "kind is group or repo");
+			parent.repos.set(slug, emptyRepo(slug));
+			return json(201, { kind: "repo", id: `${parent.id}/${slug}`, slug, path, parent_id: parent.id, pool: null, clone_url: cloneUrl(path), git_location: path });
+		};
+		if (last === undefined) {
+			if (separator >= 0) return problem(404, `${path} not found`);
+			if (method === "GET" && url.searchParams.get("flat") === "1") {
+				const nodes: { kind: string; path: string }[] = [];
+				const walk = (of: SandboxGroup, base: string[]) => {
+					for (const slug of of.groups.keys()) {
+						nodes.push({ kind: "group", path: [...base, slug].join("/") });
+						walk(of.groups.get(slug)!, [...base, slug]);
+					}
+					for (const slug of of.repos.keys()) nodes.push({ kind: "repo", path: [...base, slug].join("/") });
+				};
+				walk(root, []);
+				return json(200, { nodes: nodes.sort((a, b) => a.path.localeCompare(b.path)) });
+			}
+			if (method === "GET") {
+				return json(200, { children: await childrenOf(root, []), open_issues: await groupOpen(root, []) });
+			}
+			return create(root, []);
+		}
+		const subgroup = group.groups.get(last);
+		if (subgroup) {
+			if (separator >= 0) return problem(404, `${pathOf(last)} is a group`);
+			const base = [...walked, last];
+			if (method === "GET") {
+				return json(200, {
+					kind: "group",
+					id: subgroup.id,
+					slug: last,
+					path: pathOf(last),
+					parent_id: group.id,
+					pool: null,
+					hosted_in: null,
+					open_issues: await groupOpen(subgroup, base),
+					children: await childrenOf(subgroup, base),
 				});
 			}
-			return json(201, {
-				id: `${orgEntry.id}/${slug}`,
-				org_id: orgEntry.id,
-				org_slug: org,
-				slug,
-				pool: null,
-				clone_url: cloneUrl(slug),
-			});
+			return create(subgroup, base);
 		}
-		checkSlug(repo);
-		const repoEntry = orgEntry.repos.get(repo);
-		if (!repoEntry) throw new Refusal(404, `repository ${org}/${repo} not found`);
+		const repoEntry = group.repos.get(last);
+		if (!repoEntry) throw new Refusal(404, `${pathOf(last)} not found`);
+		if (method === "POST" && separator < 0) throw new Refusal(400, `${pathOf(last)} is a repository`);
+		const org = walked.join("/");
+		const repo = last;
+		const orgEntry = group;
+		if (extSeg === "code") {
+			try {
+				const answer = answerCode(resource.slice(1), url.searchParams);
+				return typeof answer === "string"
+					? new Response(answer, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } })
+					: json(200, answer);
+			} catch (error) {
+				// The Git host's errors are plain text.
+				if (error instanceof CodeMissing) {
+					return new Response(error.message, { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+				}
+				throw error;
+			}
+		}
+		if (extSeg === "activity" && extension === undefined) return json(200, answerActivity(SAMPLE_ACCOUNTS.alice, url.searchParams));
+		if (extSeg === "signatures") return json(200, repoEntry.branches);
+		if (extSeg === "config" && extension === "status") return json(200, repoEntry.config);
+		if (extSeg === "commits" && extension !== undefined && call === "signature") {
+			const result = repoEntry.commits.get(extension);
+			if (!result) throw notFound(`commit ${extension}`);
+			if (name === "recheck") {
+				repoEntry.commits.set(extension, {
+					status: "pending",
+					attempts: 0,
+					next_at: null,
+					last_error: null,
+					did: "did" in result ? result.did : null,
+					record_missing: false,
+				});
+				return json(204, undefined);
+			}
+			return json(200, result);
+		}
 		if (extSeg === undefined) {
-			return json(200, {
-				id: `${orgEntry.id}/${repo}`,
-				org_id: orgEntry.id,
-				org_slug: org,
-				slug: repo,
-				pool: null,
-				clone_url: cloneUrl(repo),
-				hosted_in: null,
-			});
+			return json(200, { ...repoNode(orgEntry, repo), hosted_in: null, open_issues: await repoOpen(orgEntry, walked, repo) });
+		}
+		const caller = { account: me.account, rights: me.rights };
+		if (extSeg === "contributions" && method === "GET") {
+			return json(200, (await hostOf(repoEntry, org, `${orgEntry.id}/${repo}`)).contributions(caller));
 		}
 		if (extSeg !== "extensions") return problem(404, `${path} not found`);
-		if (extension === undefined) return json(200, repoEntry.extensions);
-		if (!repoEntry.extensions.some((e) => e.extension_id === extension)) {
+		const host = await hostOf(repoEntry, org, `${orgEntry.id}/${repo}`);
+		if (extension === undefined) {
+			const installed: Installation[] = host.installed.map((i) => ({
+				installation_id: i.installationId,
+				extension_id: i.id,
+				version: i.version,
+				digest: `sha256:${i.id.length.toString(16).padStart(64, "0")}`,
+			}));
+			return json(200, installed);
+		}
+		if (!host.installed.some((i) => i.id === extension)) {
 			throw new Refusal(404, `extension ${extension} on ${org}/${repo} not found`);
 		}
-		if (call !== "tools" || name === undefined) {
-			throw new Refusal(404, `${call ?? ""} of extension ${extension} not found`);
+		if (name === undefined) throw new Refusal(404, `${call ?? ""} of extension ${extension} not found`);
+		const callBody = (allowed: string[]) => {
+			const unknown = Object.keys(body).find((key) => !allowed.includes(key));
+			if (unknown) throw new Refusal(400, `the ${call} body: unknown field \`${unknown}\``);
+			return body as Record<string, never>;
+		};
+		try {
+			switch (call) {
+				case "tools":
+					return json(200, host.tool(extension, name, body, caller));
+				case "render":
+					return json(200, host.render(extension, name, callBody(["props", "route", "ref", "path", "entity"]), caller));
+				case "actions":
+					return json(
+						200,
+						host.act(extension, name, callBody(["payload", "contribution", "route", "ref", "path", "entity"]), caller),
+					);
+				default:
+					throw new Refusal(404, `${call ?? ""} of extension ${extension} not found`);
+			}
+		} catch (error) {
+			if (error instanceof ExtensionFailure) throw new Refusal(error.status, error.message, error.kind);
+			throw error;
 		}
-		if (extension === "issues.tartan.rawkode.academy") return json(200, issuesTool(repoEntry, name, body));
-		if (extension === "kanban.tartan.rawkode.academy") return json(200, kanbanTool(repoEntry, name, body));
-		throw notFound(`tool ${name} of extension ${extension}`);
 	};
 
 	return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -462,10 +541,6 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			"http://sandbox.invalid",
 		);
 		const method = (init?.method ?? "GET").toUpperCase();
-		const headers = new Headers(init?.headers);
-		if (headers.get("authorization") !== `Bearer ${token}`) {
-			return problem(401, "unauthorized");
-		}
 		let body: Input = {};
 		if (typeof init?.body === "string" && init.body.length > 0) {
 			try {
@@ -475,7 +550,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			}
 		}
 		try {
-			return route(method, url.pathname, body);
+			return await route(method, url.pathname, url, body);
 		} catch (error) {
 			if (error instanceof Refusal) return problem(error.status, error.message, error.kind);
 			throw error;
@@ -488,9 +563,9 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 
 const DAY = 86_400_000;
 
-/** An org `acme` with a repository `api` that installs Issues and Kanban, and some issues. */
+/** An org `acme` with a repository `api` that installs Issues, Kanban and the fixture, and some issues. */
 export const sampleState = (): SandboxState => {
-	const properties: PropertyDef[] = [
+	const properties: (PropertyDef & { default?: PropertyValue })[] = [
 		{
 			name: "status",
 			kind: "select",
@@ -522,12 +597,12 @@ export const sampleState = (): SandboxState => {
 		{ name: "notes", kind: "longtext", label: "Notes" },
 	];
 	const base = Date.now() - 20 * DAY;
-	const seed: [string, string | null, Record<string, PropertyValue>, IssueState?][] = [
+	const seed: [string, string | null, Record<string, PropertyValue>, "closed"?][] = [
 		["Accept pushes over HTTP/2", "crates/gateway", {
 			status: "doing",
 			priority: "p1",
 			tags: ["feature", "infra"],
-			assignee: "admin",
+			assignee: SAMPLE_PEOPLE.alice,
 			estimate: 5,
 		}],
 		["Board columns drop cards without a status", "extensions/kanban", {
@@ -540,7 +615,7 @@ export const sampleState = (): SandboxState => {
 			status: "review",
 			priority: "p2",
 			tags: ["docs"],
-			assignee: "rawkode",
+			assignee: SAMPLE_PEOPLE.carol,
 			link: "https://example.com/design/forge-config",
 		}],
 		["Render long text properties as Markdown", "extensions/issues", {
@@ -560,65 +635,181 @@ export const sampleState = (): SandboxState => {
 			tags: ["infra"],
 			estimate: 3,
 		}],
-		["Archive the old org boards", null, { status: "wontfix", priority: "p3" }],
 		["Ship the web interface", "web", {
 			status: "done",
 			priority: "p1",
 			tags: ["feature"],
-			assignee: "admin",
 		}, "closed"],
 	];
-	const issues: Issue[] = seed.map(([title, project, props, state], index) => ({
-		number: index + 1,
-		title,
-		project,
-		state: state ?? "open",
-		author: { kind: "user", id: index % 2 === 0 ? "admin" : "rawkode" },
-		createdAt: base + index * DAY,
-		updatedAt: base + index * DAY + 3_600_000,
-		closedAt: state === "closed" ? base + index * DAY + 7_200_000 : null,
-		properties: props,
-		version: 1,
-		body: index === 0
-			? "Clients negotiating `h2` fall back to HTTP/1.1 today.\n\n## Acceptance\n\n1. `git push` over h2 succeeds\n2. The e2e suite covers it"
-			: "",
+	const issuesId = "issues.tartan.rawkode.academy";
+	const kanbanId = "kanban.tartan.rawkode.academy";
+	const authors = [SAMPLE_ACCOUNTS.alice, SAMPLE_ACCOUNTS.bob];
+	const calls: SeedCall[] = seed.map(([title, project, values], index) => ({
+		extension: issuesId,
+		tool: "create",
+		args: {
+			title,
+			...(project ? { project } : {}),
+			properties: values,
+			...(index === 0
+				? {
+					body:
+						"Clients negotiating `h2` fall back to HTTP/1.1 today.\n\n## Acceptance\n\n1. `git push` over h2 succeeds\n2. The e2e suite covers it",
+				}
+				: {}),
+		},
+		as: authors[index % 2]!,
+		at: base + index * DAY,
 	}));
+	// A short conversation on the first issue, so its page shows activity.
+	calls.push(
+		{
+			extension: issuesId,
+			tool: "comment",
+			args: { number: 1, body: "The gateway's listener already speaks h2; the push path still forces HTTP/1.1 for `git-receive-pack`." },
+			as: SAMPLE_ACCOUNTS.bob,
+			at: base + DAY + 3_600_000,
+		},
+		{
+			extension: issuesId,
+			tool: "comment",
+			args: { number: 1, body: "Good catch. I'll take it.\n\n- [x] reproduce with `GIT_TRACE_CURL`\n- [ ] fix the upgrade\n- [ ] add an e2e test" },
+			as: SAMPLE_ACCOUNTS.alice,
+			at: base + 2 * DAY,
+		},
+	);
+	seed.forEach(([, , , state], index) => {
+		if (state === "closed") {
+			calls.push({ extension: issuesId, tool: "close", args: { number: index + 1 }, as: SAMPLE_ACCOUNTS.alice, at: base + index * DAY + 7_200_000 });
+		}
+	});
+	// Issues' settings are its typed properties; Kanban's boards name them as Kanban's CUE
+	// module expands them (a property reference carries its definition).
+	const settings = Object.fromEntries(properties.map(({ name, ...def }) => [name, def]));
+	const ref = (name: string) => properties.find((p) => p.name === name)!;
+	const boards = {
+		triage: {
+			name: "Triage",
+			columns: { property: ref("status"), values: ["todo", "doing", "review", "done"] },
+			lanes: ref("priority"),
+			group: "project",
+		},
+		gateway: {
+			name: "Gateway",
+			project: "crates/gateway",
+			columns: { property: ref("status"), values: ["todo", "doing", "done"] },
+		},
+		"open-closed": { name: "Open and closed", columns: "state", group: ref("tags") },
+		people: {
+			name: "By assignee",
+			columns: { property: ref("status"), values: ["todo", "doing", "review", "done"] },
+			lanes: ref("assignee"),
+		},
+	};
 	const repo: SandboxRepo = {
 		slug: "api",
-		extensions: [
-			{
-				installation_id: "inst-issues",
-				extension_id: "issues.tartan.rawkode.academy",
-				version: "0.6.0",
-				digest: "sha256:5b1f0c7e4a9d3e8f2a6c1b7d9e0f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f",
-			},
-			{
-				installation_id: "inst-kanban",
-				extension_id: "kanban.tartan.rawkode.academy",
-				version: "0.3.0",
-				digest: "sha256:9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d3c2b1a0f9e8d",
-			},
+		installs: [
+			{ extension: issuesId, settings: { properties: settings } },
+			{ extension: kanbanId, settings: { boards } },
+			{ extension: "tartan.fixture" },
 		],
-		properties,
-		boards: [
-			{
-				id: "triage",
-				name: "Triage",
-				columns: { property: "status", values: ["todo", "doing", "review", "done"] },
-				lanes: "priority",
-				group: "project",
-			},
-			{
-				id: "gateway",
-				name: "Gateway",
-				project: "crates/gateway",
-				columns: { property: "status", values: ["todo", "doing", "done"] },
-			},
-			{ id: "open-closed", name: "Open and closed", columns: "state", group: "tags" },
-		],
-		invalidBoards: [],
-		issues,
+		seed: calls,
+		// The fixture records the repository's ref events: one per sample branch.
+		events: sampleBranches().map((branch, index) => ({
+			kind: "ref.updated",
+			data: { ref_name: branch.ref, old: "0".repeat(40), new: branch.oid, seq: index + 1 },
+		})),
+		branches: sampleBranches(),
+		commits: new Map(sampleBranches().map((b) => [b.oid, b as CommitSignature])),
+		config: { applied: { commit: "4f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c" }, pending: null },
 	};
 	const repos = new Map<string, SandboxRepo>([["api", repo]]);
-	return { orgs: new Map([["acme", { id: "org-acme", repos }]]) };
+	const now = Date.now();
+	return {
+		// acme holds the sample repository and a nested group, acme/platform, with an empty one.
+		orgs: new Map([
+			[
+				"acme",
+				{
+					id: "org-acme",
+					repos,
+					groups: new Map([["platform", { id: "grp-platform", groups: new Map(), repos: new Map([["web", emptyRepo("web")]]) }]]),
+				},
+			],
+		]),
+		repos: new Map(),
+		me: sampleOwner(),
+		people: new Map<string, PersonInfo>([
+			[SAMPLE_PEOPLE.alice, { handle: "alice.test", status: "active" }],
+			[SAMPLE_PEOPLE.bob, { handle: "bob.test", status: "active" }],
+			[SAMPLE_PEOPLE.carol, { handle: "carol.test", status: "active" }],
+		]),
+		sessions: [
+			{
+				id: "ses-browser",
+				kind: "browser",
+				device: "Firefox on Linux",
+				created_at: now - 2 * DAY,
+				last_used_at: now,
+				expires_at: now + 28 * DAY,
+				current: true,
+			},
+			{
+				id: "ses-cli",
+				kind: "cli",
+				device: "laptop",
+				created_at: now - 5 * DAY,
+				last_used_at: now - DAY,
+				expires_at: now + 25 * DAY,
+				current: false,
+			},
+		],
+		tokens: [],
+		notifications: sampleNotifications(SAMPLE_ACCOUNTS.alice, SAMPLE_PEOPLE.bob),
+	};
+};
+
+/** `main` signed by alice; `release/1.0` signed by bob, whom the rule does not allow. */
+const sampleBranches = (): RefSignature[] => {
+	const verified = (oid: string, did: string) => ({
+		status: "verified" as const,
+		oid,
+		detail: null,
+		did,
+		rkey: "3kabcdefghijk",
+		record_cid: "bafyreib2rxk3rybk3aobmv5cjuql3bm2twh4jo5uxgf5ofbcvxl2ylp7ri",
+		record_uri: `at://${did}/academy.rawkode.tartan.signature/3kabcdefghijk`,
+		record_rev: "3kabcdefghijl",
+		verified_at: Date.now() - 3_600_000,
+		revoked_at: null,
+		revoked_reason: null,
+		did_deactivated_at: null,
+		did_status: null,
+		record_missing: false,
+		author: { name: "Alice", email: "alice@example.com" },
+		committer: { name: "Alice", email: "alice@example.com" },
+		proof_url: null,
+		annotations: [],
+	});
+	return [
+		{
+			...verified("4f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c", SAMPLE_PEOPLE.alice),
+			ref: "refs/heads/main",
+			covered: true,
+			compliant: true,
+			violations: [],
+		},
+		{
+			...verified("9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b", SAMPLE_PEOPLE.bob),
+			ref: "refs/heads/release/1.0",
+			covered: true,
+			compliant: false,
+			violations: [{
+				oid: "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b",
+				problem: "signed by a DID the rule does not list",
+				did: SAMPLE_PEOPLE.bob,
+				allowed: false,
+			}],
+		},
+	];
 };

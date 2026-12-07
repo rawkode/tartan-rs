@@ -12,44 +12,54 @@ git CLI ──► walgit ──► object store (packs, WAL, CAS manifest)
                │ ref events (signed webhook, at least once)
                ▼
 browser ──► tartan gateway ──► actors on Rivet, each with its own SQLite
-                                 forge ─ org ─ repo        subscribers
-                                   │      │     │              ▲
-                                   └──────┴─────┴── outbox ────┘  (events, in order per source)
+                                 forge ─ group ─ repo      subscribers
+                                   │      │       │            ▲
+                                   └──────┴───────┴─ outbox ───┘  (events, in order per source)
 ```
 
-- **Tiers are actors.** `forge` (one per forge id), `org` and `repo` actors each own a Rivet SQLite database.
+- **Tiers are actors.** `forge` (one per forge id), group and `repo` actors each own a Rivet SQLite database. The
+  forge holds one tree: groups hold groups and repositories to any depth, and every node is addressed by its path
+  (`acme/platform/api`) under `/-/api/tree/<path>`, with a repository's resources after `/-/`. Each node keeps its
+  open-issue count, rolled up from its children.
 - **Everything is an event.** Every change appends an event to the changing actor's log in the same transaction. Each
   actor's outbox delivers events matching a subscriber's pattern (`repo.*`, `ref.>`, `>`) to the subscriber actor,
   in order per source and at least once; subscribers deduplicate on `(source, seq)`.
 - **Git is walgit's job.** Tartan creates repositories through walgit's API and turns walgit's ref events into
-  `push.accepted` and `ref.updated` events on the repository actor. Git clients send their token up front:
-  `git -c http.extraHeader="Authorization: Bearer <token>" push …`. Locally walgit's event bridge wakes on a 1 s
+  `push.accepted` and `ref.updated` events on the repository actor. People push with their Tartan access token:
+  `git -c http.extraHeader="Authorization: Bearer <token>" push …`; the gateway checks it and forwards the push with
+  the forge's own walgit token, naming the account so walgit records who pushed. Locally walgit's event bridge wakes on a 1 s
   sweep; in production, point the object store's bucket notifications at walgit's `/_events/notify`.
 - **Extensions.** Packages arrive as CUE modules that the deployment configuration lists and the forge syncs into its
   own registry. Extensions are installed and configured only by the CUE package `tartan` committed at a repository's
   root, applied on each push to `main`; `…/extensions/<id>/tools/<tool>`,
-  `…/render/<slot>` and `…/actions/<action>` call an installation. Every API call acts as `admin` until the
-  gateway has identities.
+  `…/render/<contribution>` and `…/actions/<action>` call an installation, as the signed-in person or token.
+  Extensions declare the UI they contribute (pages, slots of the forge's slot catalogue, actions, commands) in their
+  manifest; `GET /-/api/tree/<path>/-/contributions` lists it for the caller, and views are `tartan-ui@2` documents
+  (`sdk/tartan-ui.schema.json`).
+- **Identity.** People sign in with ATProto OAuth and are identified by DID; the deployment configuration's
+  `owners` administer the forge, `readers` decides who else may read, and `participants` who may also open
+  issues and comment. Scripts use access tokens
+  (`tt token create`, or `tt admin token create` for an owner). Commits are signed with `tt` as records in the
+  signer's own ATProto repository, and the forge verifies them against a repository's signing rule.
 - **Docs and specs.** `docs/` is the Nimbus documentation site; `openspec/` holds the specs and changes.
-- **Placement.** The forge actor maps `org/<org>` or `repo/<org>/<repo>` to a Rivet pool. New actors for that target
-  are created in the pool, so a large org or repository runs on its own machines while staying part of the forge.
+- **Placement.** The forge actor maps `group/<path>` or `repo/<path>` to a Rivet pool. New actors for that target
+  are created in the pool, so a large group or repository runs on its own machines while staying part of the forge.
 
 ## Goals
 
 ### Goal 1: the forge core
 
-1. Forge, org and repo actors with their own SQLite, created through the HTTP API. **Done.**
+1. Forge, group and repo actors with their own SQLite, in a tree of any depth created through the HTTP API. **Done.**
 2. Every change is an event; subscribers receive matching events in order per source, at least once. **Done.**
 3. Ref events from the Git host become forge events exactly once per `(seq, ref)`, behind a signed webhook. **Done**
    against walgit's documented event contract.
-4. Placement puts an org's and a repository's actors in a named pool. **Done.**
+4. Placement puts a group's and a repository's actors in a named pool. **Done.**
 5. `git clone`, `fetch` and `push` through walgit on RustFS, with the real webhook, and a clone from a second walgit
    host with an empty cache. **Done.**
 
 ### Goal 2: WASM extensions
 
-Extensions are WebAssembly components of the `tartan:ext@0.1.0` world (`wit/tartan.wit`), so existing extensions
-such as Issues run unchanged.
+Extensions are WebAssembly components of the `tartan:ext@0.2.0` world (`wit/tartan.wit`).
 
 1. A wasmtime host for the world: guarded SQL against the installation's database, migrations, configuration,
    clock and randomness, buffered effects, and fuel, memory and time limits per call. **Done:** the Issues
@@ -69,7 +79,8 @@ such as Issues run unchanged.
    `permissions.calls` names it. A manifest's `requires` names extensions the same configuration must install.
 
 Not yet: gates (walgit has no pre-receive hook to call them from), `notify` and why-notes (refused as
-`unavailable`), and identities beyond `admin`.
+`unavailable`), and group and repository membership (until then only owners make changes, and participants open issues and
+comment).
 
 ### First-party extensions
 
@@ -81,8 +92,8 @@ Not yet: gates (walgit has no pre-receive hook to call them from), `notify` and 
 
 ### Goal 3: the web frontend
 
-Astro, Vue single-file components and Panda CSS against the gateway's API (`web/`). **Done:** orgs and
-repositories, a repository's configuration steps, issues with every property type, and Kanban boards with drag and
+Astro, Vue single-file components and Panda CSS against the gateway's API (`web/`). **Done:** the tree of
+groups and repositories by path, with a sidebar, open-issue counts and a jump field, a repository's configuration steps, issues with every property type, and Kanban boards with drag and
 drop.
 
 ## Layout
@@ -93,6 +104,10 @@ drop.
 | `tartan-extensions` | the wasmtime host of the `tartan:ext` world, packages and migrations |
 | `tartan` | the binary: the HTTP gateway, the forge's CUE registry and the actor host |
 | `tartan-config` | repository and deployment configuration, evaluated natively as CUE |
+| `tartan-atproto` | DID, handle and record-proof verification, and the Tartan signature formats |
+| `tartan-identity-api` | the identity actor's name and action types, shared by the forge and `tt` |
+| `tartan-devnet` | a local ATProto network (PLC directory, PDS, OAuth server, Jetstream) for development and tests |
+| `tt` | the command-line interface: sign-in, access tokens, and signing and verifying Git objects |
 
 ## Demo
 
@@ -100,11 +115,16 @@ drop.
 WALGIT_BIN=/path/to/walgit REGISTRY_BIN=/path/to/registry CUE_BIN=/path/to/cue scripts/demo.sh
 ```
 
-Starts RustFS, walgit, a source CUE registry with the types, Issues and Kanban modules, the Rivet engine, the gateway
-and the web interface, then seeds org `acme` and repository `acme/api`: a configuration pushed with `git` that
-installs Issues with typed properties and Kanban with two boards, and a dozen issues. Open
-`http://127.0.0.1:4321/#/acme/api/boards/triage`; the admin token is `dev-admin-token`. Ctrl-C stops everything.
-State lives in `.dev/demo`; each run starts fresh, and `--keep` reuses the previous one. See `docs/` (Demo).
+Starts RustFS, walgit, a source CUE registry with the types, Issues, Kanban and Fixture modules, tartan-devnet (a local
+ATProto network), the Rivet engine, the gateway and the web interface, then seeds a small tree (`handbook`,
+`acme/api` and `acme/platform/gateway`) and, in `acme/api`, a configuration pushed with `git` that installs Issues
+with typed properties, Kanban with two boards, Fixture (which fills every UI slot an extension can contribute to) and a
+signing rule, commits signed with `tt` by the devnet's `@alice.test` (the owner) and `@bob.test`, and a dozen issues.
+`acme/platform/gateway` gets a small service whose configuration installs the three extensions too.
+Open the printed address (`http://127.0.0.1:4321/acme/api` when that port is free) and sign in as `@alice.test`,
+as `@carol.test`, a participant who may open issues and comment, or as `@bob.test` for read-only access; the devnet approves at once. Nothing leaves the machine. Ctrl-C stops
+everything. State lives in `.dev/demo`; each run starts fresh, and `--keep` reuses the previous one.
+`scripts/demo.sh --owner <your DID>` runs against the real ATProto network with you as the owner. See `docs/` (Demo).
 
 ## Running
 
@@ -114,8 +134,12 @@ Needs Rust 1.98, `git`, `rustfs` and `rclone` on `PATH`, and a walgit binary bui
 
 ```sh
 WALGIT_BIN=/path/to/walgit scripts/e2e.sh   # fmt, clippy and every test, git included
-WALGIT_BIN=/path/to/walgit scripts/dev.sh   # RustFS, the Rivet engine, walgit and the gateway
+WALGIT_BIN=/path/to/walgit scripts/dev.sh   # RustFS, the Rivet engine, walgit, tartan-devnet and the gateway
 ```
+
+A deployed forge needs `TARTAN_CONFIG` with at least one owner DID (`tt identity resolve <handle>` finds yours),
+`TARTAN_PUBLIC_URL` (its public `https` origin) and `TARTAN_OAUTH_KEYS_FILE` (from `tt admin oauth keygen`); there is
+no admin token. See `docs/` (Deploying) for every setting, Jetstream's privacy trade-off and the upgrade steps.
 
 Both also need `REGISTRY_BIN` (a CNCF distribution `registry` binary), `cue` (or `CUE_BIN`), `jq`, `wasm-tools` and
 the `wasm32-unknown-unknown` target: `scripts/build-extension.sh` builds an extension crate (`extensions/*`, built on

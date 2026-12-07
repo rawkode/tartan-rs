@@ -2,21 +2,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use rivetkit::client::Client;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tartan_forge::{
-    CreateOrg, CreateRepo, EventPattern, ListOrgs, ListRepos, OrgInfo, OrgStatus, OrgStatusQuery,
-    Placement, Received, ReceivedEvent, RecordRefEvents, RefEvent, RegisterSubscriber, RepoInfo,
-    RepoStatusQuery, ResolveOrg, ResolveRepo, SetPlacement, Slug, SubscriberSpec, forge_handle,
-    org_handle, repo_handle, subscriber_handle, valid_placement_target, verify_signature,
+    CreateChild, CreateChildReply, EventPattern, MigrationPending, NodeInfo, NodeKind, Placement,
+    Received, ReceivedEvent, RecordRefEvents, RefEvent, RegisterSubscriber, ResolveLocation,
+    SetPlacement, Slug, SubscriberSpec, forge_handle, group_handle, repo_handle, subscriber_handle,
+    valid_placement_target, verify_signature,
 };
 
+use crate::access::{Access, authenticate, security_headers};
 use crate::{ApiError, RegistryStore};
 
 /// The header carrying the Git host's webhook signature.
@@ -27,158 +27,90 @@ const SIGNATURE_HEADER: &str = "x-walgit-signature";
 pub struct GatewayState {
     /// The actor client.
     pub client: Client,
-    /// The bearer token the forge API requires.
-    pub admin_token: Arc<str>,
+    /// Sign-in and access: who is calling and what they may do.
+    pub access: Arc<Access>,
     /// The key the Git host signs webhook bodies with.
     pub webhook_secret: Arc<[u8]>,
     /// The forge's CUE registry, served read only at `/v2/`.
     pub registry: RegistryStore,
+    /// The tree's nodes found so far.
+    pub tree: Arc<crate::tree::Tree>,
+    /// The built web interface to serve (`TARTAN_WEB_DIR`), if this gateway serves it.
+    pub web_dir: Option<Arc<std::path::Path>>,
 }
 
 /// The gateway's routes.
 pub fn router(state: GatewayState) -> Router {
     let api = Router::new()
-        .route("/orgs", post(create_org).get(list_orgs))
-        .route("/orgs/{org}", get(org_status))
-        .route("/orgs/{org}/repos", post(create_repo).get(list_repos))
-        .route("/orgs/{org}/repos/{repo}", get(repo_status))
         .route("/placements", put(set_placement))
         .route("/placements/{*target}", get(placement))
         .route("/subscribers/{name}", put(register_subscriber))
         .route("/subscribers/{name}/events", get(received))
         .merge(crate::extension_routes::routes())
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
+        .merge(crate::account_routes::routes())
+        .merge(crate::people_routes::routes())
+        .merge(crate::notification_routes::routes())
+        .merge(crate::tree_routes::routes())
+        .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
+        .layer(middleware::from_fn(security_headers));
+    let registry = crate::registry::routes().layer(middleware::from_fn(security_headers));
+    // Webhooks and the CUE registry stay outside `authenticate`: walgit signs its webhooks, and
+    // the registry is public and read only, so `CUE_REGISTRY` evaluation needs no credential.
     Router::new()
         .nest("/-/api", api)
+        .merge(crate::auth::routes())
+        .merge(crate::oidc::routes())
+        .merge(crate::cli_auth::routes())
         .route("/-/hooks/git-host", post(git_host_events))
         .route("/-/health", get(|| async { "ok" }))
-        .merge(crate::registry::routes())
+        .merge(registry)
+        // `<path>.git/…`: Git smart HTTP for the repository at `<path>` (design D3). axum cannot
+        // match a wildcard before a suffix, so the fallback matches, then serves the web
+        // interface when this gateway has one.
+        .fallback(fallback)
+        .layer(tower_http::catch_panic::CatchPanicLayer::new())
         .with_state(state)
 }
 
-async fn require_admin(
+/// Git smart HTTP for a repository path; else the web interface, when served here; else 404.
+async fn fallback(
     State(state): State<GatewayState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, ApiError> {
-    let presented = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    match presented {
-        Some(token) if constant_time_eq(token.as_bytes(), state.admin_token.as_bytes()) => {
-            Ok(next.run(request).await)
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    match &state.web_dir {
+        Some(dir) if !crate::git_proxy::is_git_path(request.uri().path()) => {
+            crate::web::serve(dir, request).await
         }
-        _ => Err(ApiError::Unauthorized),
+        _ => crate::git_proxy::git_smart_http(State(state), request).await,
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct SlugBody {
-    slug: String,
-}
-
-async fn create_org(
-    State(state): State<GatewayState>,
-    Json(body): Json<SlugBody>,
-) -> Result<(StatusCode, Json<OrgInfo>), ApiError> {
-    let slug = parse_slug(&body.slug)?;
-    let info = forge_handle(&state.client)?
-        .send(CreateOrg { slug })
-        .await?;
-    Ok((StatusCode::CREATED, Json(info)))
-}
-
-/// An org in the forge's listing.
-#[derive(Debug, Serialize)]
-struct OrgSummary {
+/// Creates a child of the group `parent` (the root when `None`), mapping a taken slug to 409.
+pub(crate) async fn create_child(
+    state: &GatewayState,
+    parent: Option<&NodeInfo>,
+    kind: NodeKind,
     slug: Slug,
-}
-
-async fn list_orgs(State(state): State<GatewayState>) -> Result<Json<Vec<OrgSummary>>, ApiError> {
-    let orgs = forge_handle(&state.client)?.send(ListOrgs {}).await?;
-    Ok(Json(
-        orgs.into_iter()
-            .map(|org| OrgSummary { slug: org.slug })
-            .collect(),
-    ))
-}
-
-/// A repository in its org's listing.
-#[derive(Debug, Serialize)]
-struct RepoSummary {
-    slug: Slug,
-    /// `org/repo`.
-    path: String,
-    clone_url: String,
-}
-
-async fn list_repos(
-    State(state): State<GatewayState>,
-    Path(org): Path<String>,
-) -> Result<Json<Vec<RepoSummary>>, ApiError> {
-    let org = resolve_org(&state.client, &org).await?;
-    let repos = org_handle(&state.client, &org.id, org.pool)?
-        .send(ListRepos {})
+) -> Result<NodeInfo, ApiError> {
+    let (group_id, pool) = match parent {
+        Some(node) => (node.id.clone(), node.pool.clone()),
+        None => (state.tree.root_id(&state.client).await?, None),
+    };
+    let reply = group_handle(&state.client, &group_id, pool)?
+        .send(CreateChild {
+            kind,
+            slug: slug.clone(),
+        })
         .await?;
-    Ok(Json(
-        repos
-            .into_iter()
-            .map(|repo| RepoSummary {
-                path: format!("{}/{}", repo.org_slug, repo.slug),
-                slug: repo.slug,
-                clone_url: repo.clone_url,
-            })
-            .collect(),
-    ))
-}
-
-async fn org_status(
-    State(state): State<GatewayState>,
-    Path(org): Path<String>,
-) -> Result<Json<OrgStatus>, ApiError> {
-    let info = resolve_org(&state.client, &org).await?;
-    let status = org_handle(&state.client, &info.id, info.pool)?
-        .send(OrgStatusQuery {})
-        .await?;
-    Ok(Json(status))
-}
-
-async fn create_repo(
-    State(state): State<GatewayState>,
-    Path(org): Path<String>,
-    Json(body): Json<SlugBody>,
-) -> Result<(StatusCode, Json<RepoInfo>), ApiError> {
-    let slug = parse_slug(&body.slug)?;
-    let org = resolve_org(&state.client, &org).await?;
-    let info = org_handle(&state.client, &org.id, org.pool)?
-        .send(CreateRepo { slug })
-        .await?;
-    Ok((StatusCode::CREATED, Json(info)))
-}
-
-/// A repository and where its actor runs.
-#[derive(Debug, Serialize)]
-struct RepoView {
-    #[serde(flatten)]
-    info: RepoInfo,
-    /// The Rivet pool hosting the repository actor.
-    hosted_in: Option<String>,
-}
-
-async fn repo_status(
-    State(state): State<GatewayState>,
-    Path((org, repo)): Path<(String, String)>,
-) -> Result<Json<RepoView>, ApiError> {
-    let info = resolve_repo(&state.client, &org, &repo).await?;
-    let status = repo_handle(&state.client, &info.id, info.pool.clone())?
-        .send(RepoStatusQuery {})
-        .await?;
-    Ok(Json(RepoView {
-        info,
-        hosted_in: status.pool,
-    }))
+    match reply {
+        CreateChildReply::Created(node) => Ok(node),
+        CreateChildReply::Taken(other) => Err(ApiError::Conflict(format!(
+            "{slug} is already a {other} here"
+        ))),
+        CreateChildReply::PathTooLong => Err(ApiError::BadRequest(
+            "the path would be longer than 1024 bytes".to_owned(),
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -263,8 +195,9 @@ async fn received(
 }
 
 /// Ref events from the Git host. A 2xx tells the host to advance its cursor, so failures to
-/// record answer 503 and the host retries; events for repositories this forge does not know are
-/// skipped.
+/// record answer 503 and the host retries. Events name the host's `owner/name`, which the root
+/// group maps to a repository; events for locations this forge does not know are skipped, except
+/// while an org-based forge is still being migrated, when they answer 503 so none is lost.
 async fn git_host_events(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -284,45 +217,30 @@ async fn git_host_events(
     for event in events {
         by_repo.entry(event.repo.clone()).or_default().push(event);
     }
-    for (path, events) in by_repo {
-        let Some((org, repo)) = path.split_once('/') else {
-            tracing::warn!(%path, "ref events for a malformed repository path; skipped");
+    let root = state.tree.root_id(&state.client).await?;
+    for (location, events) in by_repo {
+        let found = group_handle(&state.client, &root, None)?
+            .send(ResolveLocation {
+                location: location.clone(),
+            })
+            .await?;
+        let Some(found) = found else {
+            let pending = forge_handle(&state.client)?
+                .send(MigrationPending {})
+                .await?;
+            if pending {
+                return Err(ApiError::Unavailable(anyhow::anyhow!(
+                    "ref events for {location} arrived before the forge's migration finished"
+                )));
+            }
+            tracing::warn!(%location, "ref events for a repository the forge does not know; skipped");
             continue;
         };
-        let info = match resolve_repo(&state.client, org, repo).await {
-            Ok(info) => info,
-            Err(ApiError::NotFound(_) | ApiError::BadRequest(_)) => {
-                tracing::warn!(%path, "ref events for a repository the forge does not know; skipped");
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        repo_handle(&state.client, &info.id, info.pool)?
+        repo_handle(&state.client, &found.repo_id, found.pool)?
             .send(RecordRefEvents { events })
             .await?;
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-pub(crate) async fn resolve_org(client: &Client, org: &str) -> Result<OrgInfo, ApiError> {
-    let slug = parse_slug(org)?;
-    forge_handle(client)?
-        .send(ResolveOrg { slug })
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("org {org}")))
-}
-
-pub(crate) async fn resolve_repo(
-    client: &Client,
-    org: &str,
-    repo: &str,
-) -> Result<RepoInfo, ApiError> {
-    let slug = parse_slug(repo)?;
-    let org_info = resolve_org(client, org).await?;
-    org_handle(client, &org_info.id, org_info.pool)?
-        .send(ResolveRepo { slug })
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("repository {org}/{repo}")))
 }
 
 fn check_target(target: &str) -> Result<(), ApiError> {
@@ -330,7 +248,7 @@ fn check_target(target: &str) -> Result<(), ApiError> {
         Ok(())
     } else {
         Err(ApiError::BadRequest(format!(
-            "placement target {target:?} is not org/<org> or repo/<org>/<repo>"
+            "placement target {target:?} is not group/<path> or repo/<path>"
         )))
     }
 }
@@ -338,9 +256,4 @@ fn check_target(target: &str) -> Result<(), ApiError> {
 fn parse_slug(text: &str) -> Result<Slug, ApiError> {
     text.parse()
         .map_err(|error| ApiError::BadRequest(format!("{error}")))
-}
-
-/// Compares two byte strings in time that depends only on their lengths.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0_u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }

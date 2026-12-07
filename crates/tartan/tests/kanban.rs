@@ -139,10 +139,12 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
         .put("/-/api/subscribers/config", json!({"pattern": "config.*"}))
         .await;
     assert_eq!(status, 204);
-    forge.ok("/-/api/orgs", json!({"slug": "acme"})).await;
+    forge
+        .ok("/-/api/tree", json!({"kind": "group", "slug": "acme"}))
+        .await;
     for repo in ["api", "web"] {
         forge
-            .ok("/-/api/orgs/acme/repos", json!({"slug": repo}))
+            .ok("/-/api/tree/acme", json!({"kind": "repo", "slug": repo}))
             .await;
     }
 
@@ -152,8 +154,8 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
     assert_eq!(
         registered,
         vec![
-            "issues.tartan.rawkode.academy@0.6.0",
-            "kanban.tartan.rawkode.academy@0.3.0"
+            "issues.tartan.rawkode.academy@0.9.0",
+            "kanban.tartan.rawkode.academy@0.4.0"
         ],
         "{report:?}"
     );
@@ -174,13 +176,16 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
     .await;
     assert!(forge.installed("acme/web").await.is_empty());
 
+    // The owner's forge account, which her token and sessions act as.
+    let alice = common::account(&forge.base, &forge.identity.devnet, &forge.identity.owner).await;
+
     // Issues alone first: an issue filed before Kanban is installed still reaches its boards.
     push(&forge, "acme/api", &config(ISSUES)).await;
     forge
-        .until_installed("acme/api", &["issues.tartan.rawkode.academy@0.6.0"])
+        .until_installed("acme/api", &["issues.tartan.rawkode.academy@0.9.0"])
         .await;
     let issues_tool = |tool: &str| {
-        format!("/-/api/orgs/acme/repos/api/extensions/issues.tartan.rawkode.academy/tools/{tool}")
+        format!("/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/tools/{tool}")
     };
     let created = forge
         .ok(
@@ -188,7 +193,7 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
             json!({
                 "title": "LSP crash",
                 "project": "crates/lsp",
-                "properties": {"priority": "p1", "labels": ["bug"], "owner": "alice"}
+                "properties": {"priority": "p1", "labels": ["bug"], "owner": alice}
             }),
         )
         .await;
@@ -196,14 +201,24 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
         created["issue"]["properties"]["status"], "todo",
         "{created}"
     );
+    // The owner's token is an agent acting for her account (spec: extension-runtime).
+    let author = &created["issue"]["author"];
+    assert_eq!(author["kind"], "agent", "{created}");
+    assert!(
+        author["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("token:")),
+        "{created}"
+    );
+    assert_eq!(author["onBehalfOf"], json!(alice), "{created}");
 
     push(&forge, "acme/api", &config(&format!("{ISSUES}{KANBAN}"))).await;
     forge
         .until_installed(
             "acme/api",
             &[
-                "issues.tartan.rawkode.academy@0.6.0",
-                "kanban.tartan.rawkode.academy@0.3.0",
+                "issues.tartan.rawkode.academy@0.9.0",
+                "kanban.tartan.rawkode.academy@0.4.0",
             ],
         )
         .await;
@@ -222,8 +237,10 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
             .await;
     }
 
+    open_issue_counts(&forge, &issues_tool).await;
+
     let kanban = |tool: &str| {
-        format!("/-/api/orgs/acme/repos/api/extensions/kanban.tartan.rawkode.academy/tools/{tool}")
+        format!("/-/api/tree/acme/api/-/extensions/kanban.tartan.rawkode.academy/tools/{tool}")
     };
     let listed = forge.ok(&kanban("list_boards"), json!({})).await;
     assert_eq!(
@@ -292,7 +309,14 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
         lsp["board"]["columns"],
         json!([{"value": "todo", "title": "To do"}, {"value": "done", "title": "Done"}])
     );
-    assert_eq!(layout(&lsp), vec!["bug / todo / alice: #1"]);
+    // A person group is keyed by the account and names it, so the web UI labels it by handle
+    // or name.
+    assert_eq!(layout(&lsp), vec![format!("bug / todo / {alice}: #1")]);
+    assert_eq!(
+        lsp["lanes"][0]["cells"][0]["groups"][0]["person"],
+        json!(alice),
+        "{lsp}"
+    );
 
     // A state board with lanes by project.
     let open = board_until("open", &|view| card_count(view) == 3).await;
@@ -424,5 +448,378 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
         .await;
     assert_eq!(status, 400, "{body}");
 
+    // Signed in, she is herself.
+    let session = common::sign_in(&forge.base, "alice.test", "/", None)
+        .await
+        .session();
+    let by_person: serde_json::Value = common::browser()
+        .post(format!(
+            "{}{}",
+            forge.base,
+            "/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/tools/create"
+        ))
+        .header("cookie", format!("tartan_session={session}"))
+        .header("origin", &forge.base)
+        .json(&json!({"title": "Filed in the browser", "properties": {"status": "done"}}))
+        .send()
+        .await
+        .expect("answers")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        by_person["issue"]["author"],
+        json!({"kind": "user", "id": alice}),
+        "{by_person}"
+    );
+
+    // A reader (readers: "signed_in") calls the tools the manifests declare `access: "read"`,
+    // read-only, including Kanban's board, which calls Issues; tools that write are refused
+    // with the read-only explanation.
+    let open = forge
+        .gateway(tartan_config::deployment::Readers::SignedIn, Vec::new())
+        .await;
+    let bob = common::sign_in(&open, "bob.test", "/", None)
+        .await
+        .session();
+    let as_bob = async |path: String, body: Value| {
+        let response = common::browser()
+            .post(format!("{open}{path}"))
+            .header("cookie", format!("tartan_session={bob}"))
+            .header("origin", &open)
+            .json(&body)
+            .send()
+            .await
+            .expect("answers");
+        let status = response.status().as_u16();
+        (status, response.json::<Value>().await.unwrap_or_default())
+    };
+    let (status, listed) = as_bob(issues_tool("list"), json!({})).await;
+    assert_eq!(status, 200, "{listed}");
+    let (status, board) = as_bob(kanban("board"), json!({"board": "open"})).await;
+    assert_eq!(status, 200, "{board}");
+    for (path, body) in [
+        (issues_tool("create"), json!({"title": "By a reader"})),
+        (
+            kanban("move"),
+            json!({"board": "open", "number": 1, "column": "done"}),
+        ),
+    ] {
+        let (status, refusal) = as_bob(path, body).await;
+        assert_eq!(status, 403, "{refusal}");
+        assert!(refusal.to_string().contains("read-only"), "{refusal}");
+    }
+
+    // Contributions (spec: extension-contributions): the owner sees both extensions' pages,
+    // actions and badges; a reader sees the pages but no action, and renders without intents.
+    let contributions = "/-/api/tree/acme/api/-/contributions";
+    let (status, owned) = forge.get(contributions).await;
+    assert_eq!(status, 200, "{owned}");
+    assert_eq!(owned["catalogue"], "tartan-slots@1");
+    let ids = |view: &Value, list: &str| -> Vec<String> {
+        view[list]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["id"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        ids(&owned, "contributions"),
+        vec!["issues-tab", "issue-page", "new-issue-page", "boards"],
+        "{owned}"
+    );
+    let tab = &owned["contributions"][0];
+    assert_eq!(tab["render"], "issues");
+    assert_eq!(tab["page"]["route"], "");
+    assert!(tab["badge"].is_number(), "{tab}");
+    assert_eq!(
+        ids(&owned, "actions"),
+        vec!["create", "update", "close", "reopen", "comment", "move"]
+    );
+    let response = common::browser()
+        .get(format!("{open}{contributions}"))
+        .header("cookie", format!("tartan_session={bob}"))
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(response.status().as_u16(), 200);
+    let read: Value = response.json().await.expect("json");
+    assert_eq!(ids(&read, "contributions").len(), 3, "{read}");
+    assert!(ids(&read, "actions").is_empty(), "{read}");
+    assert_eq!(read["rights"], json!(["read"]));
+
+    let render = |extension: &str, name: &str| {
+        format!("/-/api/tree/acme/api/-/extensions/{extension}/render/{name}")
+    };
+    let kanban_id = "kanban.tartan.rawkode.academy";
+    let owned_board = forge
+        .ok(&render(kanban_id, "boards"), json!({"route": "open"}))
+        .await;
+    let board_of = |doc: &Value| -> Value {
+        doc["root"]["children"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|node| node["t"] == "board")
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let board_node = board_of(&owned_board);
+    assert_eq!(board_node["t"], "board", "{owned_board}");
+    assert_eq!(board_node["onMove"]["id"], "move");
+    let (status, read_board) = as_bob(render(kanban_id, "board"), json!({"route": "open"})).await;
+    assert_eq!(status, 200, "{read_board}");
+    assert_eq!(board_of(&read_board)["t"], "board", "{read_board}");
+    assert!(
+        board_of(&read_board).get("onMove").is_none(),
+        "{read_board}"
+    );
+    let moved = forge
+        .ok(
+            "/-/api/tree/acme/api/-/extensions/kanban.tartan.rawkode.academy/actions/move",
+            json!({"payload": {"board": "open", "number": 1, "column": "closed"}, "contribution": "board"}),
+        )
+        .await;
+    assert_eq!(moved["invalidate"], json!(["board"]), "{moved}");
+    let (status, refused) = forge
+        .post(
+            "/-/api/tree/acme/api/-/extensions/kanban.tartan.rawkode.academy/actions/move",
+            json!({"payload": {"board": "open", "number": 1}}),
+        )
+        .await;
+    assert_eq!(status, 400, "the payload misses column: {refused}");
+    // Moving issue 1 to the closed column closed it, and the counts follow.
+    open_issue_counts(&forge, &issues_tool).await;
+    let issue_page = forge
+        .ok(
+            &render("issues.tartan.rawkode.academy", "issue"),
+            json!({"route": "1"}),
+        )
+        .await;
+    assert!(
+        issue_page.to_string().contains("markdownEditor"),
+        "{issue_page}"
+    );
+
+    participants(&forge, &issues_tool).await;
     forge.stop().await;
+}
+
+/// Open-issue counts (spec tree-navigation, *Open-issue counts*): the repository, its group and
+/// the top level each reach the number of issues Issues lists as open.
+async fn open_issue_counts(forge: &Forge, issues_tool: &dyn Fn(&str) -> String) {
+    let listed = forge
+        .ok(&issues_tool("list"), json!({"state": "open", "limit": 100}))
+        .await;
+    let open = listed["issues"]
+        .as_array()
+        .map(Vec::len)
+        .expect("issues are listed");
+    let open = json!(open);
+    let child = |view: &Value, slug: &str| {
+        view["children"]
+            .as_array()
+            .and_then(|children| children.iter().find(|child| child["slug"] == slug))
+            .map(|child| child["open_issues"].clone())
+            .unwrap_or(Value::Null)
+    };
+    forge
+        .until(
+            &format!("{open} open issues rolled up"),
+            async || {
+                let (_, repo) = forge.get("/-/api/tree/acme/api").await;
+                let (_, group) = forge.get("/-/api/tree/acme").await;
+                let (_, top) = forge.get("/-/api/tree").await;
+                json!({
+                    "repo": repo["open_issues"],
+                    "in_group": child(&group, "api"),
+                    "group": group["open_issues"],
+                    "at_top": child(&top, "acme"),
+                    "total": top["open_issues"],
+                })
+            },
+            |seen| {
+                ["repo", "in_group", "group", "at_top", "total"]
+                    .iter()
+                    .all(|key| seen[*key] == open)
+            },
+        )
+        .await;
+}
+
+/// Participants (spec forge-access, *Participants*): on a private forge, carol, listed in
+/// `participants`, reads, opens issues and comments, but sets no properties and closes nothing;
+/// bob, listed nowhere, is refused. Reading never spends her budget, and opening and commenting
+/// do until the gateway answers 429.
+async fn participants(forge: &Forge, issues_tool: &dyn Fn(&str) -> String) {
+    use tartan_config::deployment::Readers;
+    let carol_did = forge
+        .identity
+        .devnet
+        .did("carol.test")
+        .await
+        .expect("carol");
+    let joining = forge
+        .gateway_participating(
+            Readers::Owners,
+            Readers::Listed(vec![carol_did.parse().expect("a DID")]),
+        )
+        .await;
+    let carol = common::sign_in(&joining, "carol.test", "/", None)
+        .await
+        .session();
+    let bob = common::sign_in(&joining, "bob.test", "/", None)
+        .await
+        .session();
+    let as_who = async |session: &str, path: String, body: Option<Value>| {
+        let request = match body {
+            Some(body) => common::browser()
+                .post(format!("{joining}{path}"))
+                .json(&body),
+            None => common::browser().get(format!("{joining}{path}")),
+        };
+        let response = request
+            .header("cookie", format!("tartan_session={session}"))
+            .header("origin", &joining)
+            .send()
+            .await
+            .expect("answers");
+        let status = response.status().as_u16();
+        (status, response.json::<Value>().await.unwrap_or_default())
+    };
+    let carol_account = common::account(&joining, &forge.identity.devnet, &carol_did).await;
+
+    let (status, me) = as_who(&carol, "/-/api/me".to_owned(), None).await;
+    assert_eq!(
+        (status, me["rights"].clone()),
+        (200, json!(["read", "participate"]))
+    );
+
+    let (status, opened) = as_who(
+        &carol,
+        issues_tool("create"),
+        Some(json!({"title": "Typo in the README"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{opened}");
+    assert_eq!(
+        opened["issue"]["author"],
+        json!({"kind": "user", "id": carol_account}),
+        "{opened}"
+    );
+    let number = opened["issue"]["number"].clone();
+    let (status, refusal) = as_who(
+        &carol,
+        issues_tool("create"),
+        Some(json!({"title": "Typed", "properties": {"priority": "p1"}})),
+    )
+    .await;
+    assert_eq!(status, 403, "{refusal}");
+    assert!(refusal.to_string().contains("properties"), "{refusal}");
+    let (status, commented) = as_who(
+        &carol,
+        issues_tool("comment"),
+        Some(json!({"number": number, "body": "Seen on main too"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{commented}");
+    let (status, acted) = as_who(
+        &carol,
+        "/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/actions/comment"
+            .to_owned(),
+        Some(json!({"payload": {"number": number, "body": "And on the docs site"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{acted}");
+    let (status, got) = as_who(&carol, issues_tool("get"), Some(json!({"number": number}))).await;
+    assert_eq!(status, 200, "{got}");
+    let comments = got["comments"].as_array().cloned().unwrap_or_default();
+    assert_eq!(comments.len(), 2, "{got}");
+    assert_eq!(comments[0]["body"], "Seen on main too");
+    assert_eq!(comments[0]["author"]["id"], json!(carol_account));
+
+    // Closing is the owners' to do, by tool or by action; so is making a group.
+    let (status, refusal) = as_who(
+        &carol,
+        issues_tool("close"),
+        Some(json!({"number": number})),
+    )
+    .await;
+    assert_eq!(status, 403, "{refusal}");
+    assert!(
+        refusal
+            .to_string()
+            .contains("participants may call only participate tools"),
+        "{refusal}"
+    );
+    let (status, refusal) = as_who(
+        &carol,
+        "/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/actions/close".to_owned(),
+        Some(json!({"payload": {"number": number}})),
+    )
+    .await;
+    assert_eq!(status, 403, "{refusal}");
+    let (status, refusal) = as_who(
+        &carol,
+        "/-/api/tree".to_owned(),
+        Some(json!({"kind": "group", "slug": "carols"})),
+    )
+    .await;
+    assert_eq!(status, 403, "{refusal}");
+
+    // She sees the new-issue page and the participate actions; bob, listed nowhere on this
+    // private forge, cannot even read.
+    let (status, offered) = as_who(
+        &carol,
+        "/-/api/tree/acme/api/-/contributions".to_owned(),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{offered}");
+    let actions: Vec<&str> = offered["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    assert_eq!(actions, vec!["create", "comment"], "{offered}");
+    assert!(offered.to_string().contains("new-issue-page"), "{offered}");
+    let (status, refusal) = as_who(
+        &bob,
+        issues_tool("comment"),
+        Some(json!({"number": number, "body": "me too"})),
+    )
+    .await;
+    assert_eq!(status, 403, "{refusal}");
+    let (status, _) = as_who(&bob, issues_tool("list"), Some(json!({}))).await;
+    assert_eq!(status, 403);
+
+    // Reading spends nothing: after four participating calls (the refused create counts), a
+    // dozen reads leave six of her ten; then commenting runs out with 429.
+    for _ in 0..12 {
+        let (status, _) = as_who(&carol, issues_tool("get"), Some(json!({"number": number}))).await;
+        assert_eq!(status, 200);
+    }
+    let mut accepted = 0;
+    let refusal = loop {
+        let (status, body) = as_who(
+            &carol,
+            issues_tool("comment"),
+            Some(json!({"number": number, "body": format!("ping {accepted}")})),
+        )
+        .await;
+        match status {
+            200 => accepted += 1,
+            429 => break body,
+            other => panic!("comment answered {other}: {body}"),
+        }
+        assert!(accepted <= 8, "no limit after {accepted} comments");
+    };
+    // One token may have refilled while the test ran (one per 30 s).
+    assert!(
+        (6..=7).contains(&accepted),
+        "{accepted} comments before 429"
+    );
+    assert!(refusal.to_string().contains("try again later"), "{refusal}");
 }
