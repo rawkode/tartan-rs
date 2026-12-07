@@ -61,6 +61,8 @@ pub enum Resource {
     Signatures,
     /// `-/config/status`.
     ConfigStatus,
+    /// `-/activity`: the repository's event log, newest first.
+    Activity,
     /// `-/code/<rest>`: Git browsing, read only.
     Code(String),
 }
@@ -153,6 +155,7 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
         ["proofs", sha256] => Resource::Proof((*sha256).to_owned()),
         ["signatures"] => Resource::Signatures,
         ["config", "status"] => Resource::ConfigStatus,
+        ["activity"] => Resource::Activity,
         // Code browsing keeps its own path (refs and file paths have their own grammar).
         ["code", rest @ ..] => Resource::Code(rest.join("/")),
         _ => return None,
@@ -215,6 +218,10 @@ struct CreateBody {
 struct TreeQuery {
     #[serde(rename = "ref")]
     ref_name: Option<String>,
+    /// The activity page's cursor: events before this sequence number.
+    before: Option<u64>,
+    /// The activity page's size.
+    n: Option<u32>,
 }
 
 /// Every tree request.
@@ -349,6 +356,11 @@ async fn handle(
         (Resource::ConfigStatus, true) => crate::signature_routes::config_status(state, &repo)
             .await
             .map(IntoResponse::into_response),
+        (Resource::Activity, true) => {
+            crate::activity_routes::activity(state, &repo, query.before, query.n)
+                .await
+                .map(IntoResponse::into_response)
+        }
         (Resource::Code(rest), true) => {
             let rest = match rest.trim_matches('/') {
                 "" => "refs",
@@ -548,6 +560,12 @@ mod tests {
                 .expect("parses")
                 .resource,
             Resource::ConfigStatus
+        );
+        assert_eq!(
+            parse("/-/api/tree/a/b/-/activity", None)
+                .expect("parses")
+                .resource,
+            Resource::Activity
         );
         assert_eq!(
             parse("/-/api/tree/a/-/code/tree/main/src/lib.rs", None)
