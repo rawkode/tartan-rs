@@ -361,6 +361,82 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     let readme = std::fs::read_to_string(clone.join("README.md")).expect("read");
     assert_eq!(readme, "two\n");
 
+    // Browsing the code through the forge: files, history and diffs from the Git host's API.
+    let code = |path: String| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            let response = http
+                .get(format!("{base}/-/api/tree/acme/platform/api/-/code/{path}"))
+                .bearer_auth(token())
+                .send()
+                .await
+                .expect("gateway answers");
+            let status = response.status().as_u16();
+            let text = response.text().await.expect("body");
+            (status, text)
+        }
+    };
+    let json = |text: &str| serde_json::from_str::<Value>(text).expect("json");
+    let (status, refs) = code("refs".to_owned()).await;
+    assert_eq!(status, 200, "{refs}");
+    assert_eq!(json(&refs)["head"]["sha"], second.as_str());
+    let (status, tree) = code(format!("tree/{second}")).await;
+    assert_eq!(status, 200, "{tree}");
+    assert_eq!(json(&tree)["entries"][0]["name"], "README.md");
+    let (status, blob) = code(format!("blob/{second}/README.md")).await;
+    assert_eq!(status, 200, "{blob}");
+    assert_eq!(json(&blob)["contents"], "two\n");
+    let (status, commit) = code(format!("commit/{second}")).await;
+    assert_eq!(status, 200, "{commit}");
+    let commit = json(&commit);
+    assert!(
+        commit["patch"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("+two"),
+        "{commit}"
+    );
+    assert_eq!(
+        commit["commit"]["change_id"],
+        Value::Null,
+        "a plain Git commit"
+    );
+    // The Git host's administration is not reachable through the forge.
+    assert_eq!(code("settings".to_owned()).await.0, 404);
+    assert_eq!(code("ops/fsck".to_owned()).await.0, 404);
+
+    // A commit Jujutsu wrote records its change id in a `change-id` header.
+    let raw = run(&work, "git", &["cat-file", "commit", "HEAD"]).await;
+    let (headers, message) = raw.split_once("\n\n").expect("a commit");
+    let with_change =
+        format!("{headers}\nchange-id zzzzyyyyxxxxwwwwvvvvuuuuttttssss\n\njj: {message}\n");
+    std::fs::write(dir.join("jj-commit"), &with_change).expect("write");
+    let jj_commit = run(
+        &work,
+        "git",
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            dir.join("jj-commit").to_str().expect("utf-8"),
+        ],
+    )
+    .await;
+    run(&work, "git", &["update-ref", "refs/heads/jj", &jj_commit]).await;
+    push("refs/heads/jj:refs/heads/jj").await;
+    let (status, page) = code("commits?ref=jj&n=2".to_owned()).await;
+    assert_eq!(status, 200, "{page}");
+    let page = json(&page);
+    assert_eq!(page["commits"][0]["sha"], jj_commit.as_str());
+    assert_eq!(
+        page["commits"][0]["change_id"],
+        "zzzzyyyyxxxxwwwwvvvvuuuuttttssss"
+    );
+    assert_eq!(page["commits"][1]["change_id"], Value::Null);
+    push(":refs/heads/jj").await;
+
     // A group is not a repository: its `.git` URL answers 404, as does an unknown path.
     for path in ["acme/platform", "acme/nope", "acme/platform/api/more"] {
         let status = http
@@ -464,6 +540,8 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
             .iter()
             // Signature checks of the same pushes are `ref.*` events too.
             .filter(|received| received["event"]["type"] == "ref.updated")
+            // The browsing check's own branch.
+            .filter(|received| received["event"]["data"]["ref_name"] != "refs/heads/jj")
             .map(|received| {
                 let data = &received["event"]["data"];
                 let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();

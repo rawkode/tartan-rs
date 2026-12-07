@@ -153,8 +153,8 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
         ["proofs", sha256] => Resource::Proof((*sha256).to_owned()),
         ["signatures"] => Resource::Signatures,
         ["config", "status"] => Resource::ConfigStatus,
-        // Code browsing keeps its own raw path (refs and file paths have their own grammar).
-        ["code", ..] => Resource::Code(raw[1..].join("/")),
+        // Code browsing keeps its own path (refs and file paths have their own grammar).
+        ["code", rest @ ..] => Resource::Code(rest.join("/")),
         _ => return None,
     })
 }
@@ -234,18 +234,30 @@ async fn dispatch(
     let Some(target) = parse(uri.path(), uri.query()) else {
         return ApiError::NotFound(uri.path().to_owned()).into_response();
     };
-    let result = handle(&state, &caller, &method, &headers, target, query, body).await;
+    let result = handle(
+        &state,
+        &caller,
+        &method,
+        &headers,
+        uri.query(),
+        target,
+        query,
+        body,
+    )
+    .await;
     match result {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle(
     state: &GatewayState,
     caller: &RequestPrincipal,
     method: &Method,
     headers: &axum::http::HeaderMap,
+    raw_query: Option<&str>,
     target: TreeTarget,
     query: TreeQuery,
     body: Bytes,
@@ -338,10 +350,14 @@ async fn handle(
             .await
             .map(IntoResponse::into_response),
         (Resource::Code(rest), true) => {
-            let _ = (rest, headers);
-            Err(ApiError::NotFound(
-                "code browsing is not available yet".to_owned(),
-            ))
+            let rest = match rest.trim_matches('/') {
+                "" => "refs",
+                rest => rest,
+            };
+            if !crate::code_routes::allowed(rest) {
+                return Err(ApiError::NotFound(format!("code/{rest}")));
+            }
+            crate::code_routes::browse_node(&repo, rest, raw_query, headers).await
         }
         _ => Err(method_not_allowed()),
     }
@@ -538,6 +554,19 @@ mod tests {
                 .expect("parses")
                 .resource,
             Resource::Code("tree/main/src/lib.rs".to_owned())
+        );
+        assert_eq!(
+            parse("/-/api/tree/a/-/code/blob/main/a%20b.md", None)
+                .expect("parses")
+                .resource,
+            Resource::Code("blob/main/a b.md".to_owned()),
+            "decoded, as the browsing reader encodes each segment again"
+        );
+        assert_eq!(
+            parse("/-/api/tree/a/-/code", None)
+                .expect("parses")
+                .resource,
+            Resource::Code(String::new())
         );
         assert_eq!(parse("/-/api/tree/a/-/extensions/x/delete/y", None), None);
         assert_eq!(parse("/-/api/tree/a/-/signatures/more", None), None);
