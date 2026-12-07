@@ -12,7 +12,7 @@ use tartan_extensions::contributions::{Right, SlotKind, SlotScope};
 use tartan_extensions::{Contributes, SLOT_CATALOGUE};
 use tartan_forge::{
     Act, Badges, CallReply, CallTool, InstallationInfo, InstallationQuery, ListInstallations,
-    ListPackages, PackageInfo, PackageQuery, Render, RepoInfo, ViewContext, ViewEntity,
+    ListPackages, NodeInfo, PackageInfo, PackageQuery, Render, ViewContext, ViewEntity,
     extension_handle, forge_handle, repo_handle,
 };
 
@@ -47,7 +47,7 @@ async fn list_on_repo(
     State(state): State<GatewayState>,
     Path((org, repo)): Path<(String, String)>,
 ) -> Result<Json<Vec<InstallationInfo>>, ApiError> {
-    let repo = resolve_repo(&state.client, &org, &repo).await?;
+    let repo = resolve_repo(&state, &org, &repo).await?;
     Ok(Json(
         repo_handle(&state.client, &repo.id, repo.pool.clone())?
             .send(ListInstallations {})
@@ -62,7 +62,7 @@ async fn call_on_repo(
     Json(input): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let principal = caller.0.ok_or(ApiError::Unauthorized)?;
-    let repo = resolve_repo(&state.client, &org, &repo).await?;
+    let repo = resolve_repo(&state, &org, &repo).await?;
     call_extension(&state, &repo, &extension, &call, name, input, &principal).await
 }
 
@@ -109,7 +109,7 @@ fn body<T: for<'de> Deserialize<'de>>(input: Value, call: &str) -> Result<T, Api
 /// contribution (page or slot contribution) or the action.
 async fn call_extension(
     state: &GatewayState,
-    repo: &RepoInfo,
+    repo: &NodeInfo,
     extension: &str,
     call: &str,
     name: String,
@@ -131,12 +131,7 @@ async fn call_extension(
             extension_id: extension.to_owned(),
         })
         .await?
-        .ok_or_else(|| {
-            ApiError::NotFound(format!(
-                "extension {extension} on {}/{}",
-                repo.org_slug, repo.slug
-            ))
-        })?;
+        .ok_or_else(|| ApiError::NotFound(format!("extension {extension} on {}", repo.path)))?;
     let handle = extension_handle(
         &state.client,
         &installation.installation_id,
@@ -289,7 +284,7 @@ async fn contributions_on_repo(
     Path((org, repo)): Path<(String, String)>,
 ) -> Result<Json<ContributionsView>, ApiError> {
     let principal = caller.0.ok_or(ApiError::Unauthorized)?;
-    let repo = resolve_repo(&state.client, &org, &repo).await?;
+    let repo = resolve_repo(&state, &org, &repo).await?;
     let installations = repo_handle(&state.client, &repo.id, repo.pool.clone())?
         .send(ListInstallations {})
         .await?;
