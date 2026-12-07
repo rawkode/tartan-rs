@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
- * A compact line of an issue's set properties, for lists and cards. Long text is left out.
- * Select options are coloured by their label hue; other values are neutral.
+ * A compact line of set property values (a query's chips cell, a board card's properties),
+ * typed by their definitions. Long text is left out. Select options are coloured by their label
+ * hue; other values are neutral.
  */
 import { computed } from "vue";
 import { css } from "styled-system/css";
