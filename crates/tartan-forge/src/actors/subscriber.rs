@@ -56,6 +56,22 @@ impl Action for Deliver {
     const NAME: &'static str = "deliver";
 }
 
+/// Moves the cursor of source `from` to source `to`, for a source that was renamed (an org
+/// migrated to a group). Repeating it changes nothing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenameSource {
+    /// The old source name.
+    pub from: String,
+    /// The new source name.
+    pub to: String,
+}
+
+impl Action for RenameSource {
+    type Output = ();
+
+    const NAME: &'static str = "renameSource";
+}
+
 /// The received events after position `after`, in the order received.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Received {
@@ -80,10 +96,12 @@ impl Action for Received {
     const NAME: &'static str = "received";
 }
 
+crate::actors::action_set!(SubscriberActions = [Deliver, Received, RenameSource]);
+
 #[async_trait]
 impl Actor for Subscriber {
     type Input = ();
-    type Actions = (Deliver, Received);
+    type Actions = SubscriberActions;
     type Events = ();
     type ConnParams = ();
     type Action = action::Raw;
@@ -141,6 +159,37 @@ impl Handler<Deliver> for Subscriber {
                 },
                 SqliteTransactionOptions {
                     name: Some("deliver"),
+                    timeout: None,
+                },
+            )
+            .await
+    }
+}
+
+impl Handler<RenameSource> for Subscriber {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RenameSource) -> Result<()> {
+        ctx.sql()
+            .transaction(
+                move |tx| async move {
+                    tx.execute(
+                        "INSERT INTO cursors (source, seq)
+                         SELECT ?, seq FROM cursors WHERE source = ?
+                         ON CONFLICT (source) DO UPDATE SET seq = MAX(seq, excluded.seq)",
+                        Some(vec![
+                            param_text(action.to.as_str()),
+                            param_text(action.from.as_str()),
+                        ]),
+                    )
+                    .await?;
+                    tx.execute(
+                        "DELETE FROM cursors WHERE source = ?",
+                        Some(vec![param_text(action.from.as_str())]),
+                    )
+                    .await?;
+                    Ok(())
+                },
+                SqliteTransactionOptions {
+                    name: Some("rename_source"),
                     timeout: None,
                 },
             )

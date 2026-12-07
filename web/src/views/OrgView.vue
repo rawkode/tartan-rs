@@ -9,8 +9,10 @@ import CopyButton from "../components/ui/CopyButton.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
 import PageHeader from "../components/ui/PageHeader.vue";
+import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
+import { isNotFound } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
 import { useResource } from "../lib/resource.ts";
 import { hasRight } from "../lib/account.ts";
@@ -62,7 +64,7 @@ const styles = {
 		color: "fg.default",
 		borderRadius: "sm",
 		_hover: { color: "accent.fg", textDecoration: "underline" },
-		_focusVisible: { outline: "2px solid", outlineColor: "focus", outlineOffset: "2px" },
+		focusRing: "outside",
 	}),
 	icon: css({ color: "fg.subtle" }),
 	clone: css({
@@ -75,7 +77,7 @@ const styles = {
 	}),
 	url: css({
 		fontFamily: "mono",
-		fontSize: "xs",
+		fontSize: "sm",
 		color: "fg.muted",
 		bg: "bg.subtle",
 		px: "2",
@@ -86,14 +88,20 @@ const styles = {
 		whiteSpace: "nowrap",
 	}),
 	create: css({ mb: "6" }),
-	eyebrow: css({ display: "flex", gap: "2", alignItems: "center", mb: "2", color: "fg.muted", fontSize: "xs" }),
-	section: css({ fontSize: "sm", fontWeight: "semibold", color: "fg.muted", mb: "3", textTransform: "uppercase", letterSpacing: "0.04em" }),
+	eyebrow: css({ display: "flex", gap: "2", alignItems: "center", mb: "2", color: "fg.muted", fontSize: "sm" }),
+	section: css({ fontSize: "md", fontWeight: "semibold", color: "fg.muted", mb: "3", textTransform: "uppercase", letterSpacing: "0.04em" }),
 	stack: css({ display: "grid", gap: "4" }),
 };
 </script>
 
 <template>
-	<ProblemAlert v-if="status.error.value" :error="status.error.value" @retry="status.reload()" />
+	<MissingNotice
+		v-if="isNotFound(status.error.value)"
+		:what="props.org"
+		:back="{ name: 'orgs' }"
+		back-label="All organisations"
+	/>
+	<ProblemAlert v-else-if="status.error.value" :error="status.error.value" @retry="status.reload()" />
 	<template v-else>
 		<PageHeader :title="props.org" description="Repositories in this org.">
 			<template #eyebrow>
