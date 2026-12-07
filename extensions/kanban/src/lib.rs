@@ -14,8 +14,9 @@
 //! The card is then kept as the issue `update` returns it, unless a newer snapshot is already
 //! kept; the snapshot of that version replaces it when it arrives.
 //!
-//! Tools: `list_boards`, `board` and `move`. The `board` slot renders a board (`props.board`),
-//! and its `move` action moves a card.
+//! Tools: `list_boards`, `board` and `move`. The page `board` (route `:board?`, opened by the
+//! `repo.tab` contribution `boards`) renders a board as a `board` node whose `onMove` is the
+//! declared `move` action (for those who may write), or the list of boards without one.
 
 pub mod board;
 
@@ -24,7 +25,9 @@ use board::{
 };
 use tartan_ext::serde_json::{self, Map, Value, json};
 use tartan_ext::sql::{self, Row, params};
-use tartan_ext::{Error, Event, Extension, Json, SlotContext, calls, export, ui};
+use tartan_ext::{
+    Error, Event, Extension, Json, SlotContext, calls, export, has_right, route_param, ui,
+};
 
 /// The extension whose snapshots the cards follow.
 const ISSUES: &str = "issues.tartan.rawkode.academy";
@@ -202,88 +205,220 @@ fn move_card(args: &Value, repo: Option<&str>) -> Result<Value, Error> {
     Ok(json!({ "card": card_json(&card) }))
 }
 
-/// One card with a button for each other column of the board.
-fn card_node(board: &Board, card: &Value, column: &str) -> ui::Node {
-    let mut row = vec![ui::text(format!(
-        "#{} {}",
-        card["number"],
-        card["title"].as_str().unwrap_or_default()
-    ))];
-    for other in board.columns.iter().filter(|c| c.value != column) {
-        let payload = json!({ "board": board.id, "number": card["number"], "column": other.value });
-        row.push(ui::button(
-            &format!("→ {}", other.title),
-            ui::action("move", Some(payload), None),
-            None,
-        ));
+/// The id of a lane or group value; the "none" lane has no value.
+fn value_id(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| "~none".to_owned(), str::to_owned)
+}
+
+/// The event types after which a board is rendered again: Issues' snapshots.
+const REFRESH_ON: &str = "x.issues.tartan.rawkode.academy.issue.*";
+
+/// Issues' property definitions, which type and colour the cards' chips; none when Issues
+/// cannot list them, so a board still shows.
+fn property_defs(repo: Option<&str>) -> Vec<Value> {
+    let Some(repo) = repo else {
+        return Vec::new();
+    };
+    calls::call(ISSUES, Some(repo), "properties", &json!({}))
+        .ok()
+        .and_then(|listed| listed["properties"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// The `board` page for a board: a switcher between the boards, the board's name with what
+/// its lanes and groups are by, a `board` node with cards movable with the `move` action when
+/// `can_move`, and the unplaced cards listed below it.
+fn board_doc(
+    board: &Board,
+    boards: &[Board],
+    defs: Vec<Value>,
+    can_move: bool,
+) -> Result<Value, Error> {
+    Ok(view_doc(
+        board,
+        boards,
+        &board.view(&cards()?),
+        defs,
+        can_move,
+    ))
+}
+
+/// The boards as links, the current one marked; none for a single board.
+fn switcher(boards: &[Board], current: &str) -> Option<Value> {
+    if boards.len() < 2 {
+        return None;
     }
-    ui::card(row)
+    let items: Vec<ui::NavItem> = boards
+        .iter()
+        .map(|b| ui::NavItem {
+            text: &b.name,
+            href: b.id.clone(),
+            icon: Some("project"),
+            note: b.project.as_deref(),
+            current: b.id == current,
+        })
+        .collect();
+    Some(ui::nav("Boards", &items))
 }
 
-/// The `board` slot: a section per lane, each a grid of the columns, each cell its groups.
-fn board_doc(board: &Board) -> Result<Value, Error> {
-    Ok(view_doc(board, &board.view(&cards()?)))
+/// What a board is laid out by: `Lanes by priority · grouped by project`.
+fn layout_text(board: &Board) -> String {
+    let mut parts = Vec::new();
+    if let Some(project) = &board.project {
+        parts.push(format!("Only {project}"));
+    }
+    if let Some(lanes) = &board.lanes {
+        parts.push(format!("Lanes by {}", lanes.name()));
+    }
+    if let Some(group) = &board.group {
+        parts.push(format!("grouped by {}", group.name()));
+    }
+    parts.join(" · ")
 }
 
-/// The `board` slot's document for a board's view.
-fn view_doc(board: &Board, view: &Value) -> Value {
-    let width = u8::try_from(board.columns.len()).unwrap_or(u8::MAX);
-    let titles: Vec<&str> = board.columns.iter().map(|c| c.title.as_str()).collect();
-    let mut children = vec![ui::heading(&board.name, 2)];
-    for lane in view["lanes"].as_array().into_iter().flatten() {
-        let cells = lane["cells"]
+/// The `board` page's document for a board's view.
+fn view_doc(
+    board: &Board,
+    boards: &[Board],
+    view: &Value,
+    defs: Vec<Value>,
+    can_move: bool,
+) -> Value {
+    let columns: Vec<ui::Column> = board
+        .columns
+        .iter()
+        .map(|c| ui::Column {
+            id: &c.value,
+            title: &c.title,
+            tone: None,
+        })
+        .collect();
+    let laned = board.lanes.is_some();
+    let lane_ids: Vec<String> = view["lanes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|lane| value_id(&lane["value"]))
+        .collect();
+    let lanes: Vec<ui::Lane> = if laned {
+        view["lanes"]
             .as_array()
             .into_iter()
             .flatten()
-            .zip(&titles)
-            .map(|(cell, title)| {
-                let column = cell["column"].as_str().unwrap_or_default();
-                let mut items = vec![ui::heading(title, 3)];
-                let mut empty = true;
-                for group in cell["groups"].as_array().into_iter().flatten() {
-                    if let Some(did) = group["person"].as_str() {
-                        items.push(ui::person(did));
-                    } else if let Some(title) = group["title"].as_str().filter(|t| !t.is_empty()) {
-                        items.push(ui::label(title));
-                    }
-                    for card in group["cards"].as_array().into_iter().flatten() {
-                        empty = false;
-                        items.push(card_node(board, card, column));
-                    }
-                }
-                if empty {
-                    items.push(ui::text("No issues"));
-                }
-                ui::stack(items)
+            .zip(&lane_ids)
+            .map(|(lane, id)| ui::Lane {
+                id,
+                title: lane["title"].as_str().unwrap_or_default(),
+                // A person lane is labelled by a person node, which the UI shows as `@handle`.
+                header: lane["person"].as_str().map(ui::person),
             })
-            .collect();
-        let grid = ui::grid(cells, width);
-        // A person lane is labelled by a person node, which the UI shows as `@handle`.
-        match (
-            lane["person"].as_str(),
-            lane["title"].as_str().filter(|t| !t.is_empty()),
-        ) {
-            (Some(did), _) => children.push(ui::stack(vec![ui::person(did), grid])),
-            (None, Some(title)) => children.push(ui::section(title, vec![grid])),
-            (None, None) => children.push(grid),
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut cards = Vec::new();
+    for (lane, lane_id) in view["lanes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .zip(&lane_ids)
+    {
+        for cell in lane["cells"].as_array().into_iter().flatten() {
+            let column = cell["column"].as_str().unwrap_or_default();
+            for group in cell["groups"].as_array().into_iter().flatten() {
+                let group_title = group["title"].as_str().filter(|t| !t.is_empty());
+                for card in group["cards"].as_array().into_iter().flatten() {
+                    let closed = card["state"] == "closed";
+                    cards.push(ui::Card {
+                        id: card["number"].to_string(),
+                        column: board
+                            .columns
+                            .iter()
+                            .find(|c| c.value == column)
+                            .map_or("", |c| c.value.as_str()),
+                        lane: laned.then_some(lane_id.as_str()),
+                        group: group_title,
+                        title: card["title"].as_str().unwrap_or_default().to_owned(),
+                        reference: Some(format!("#{}", card["number"])),
+                        href: None,
+                        entity: Some(("issue", card["number"].to_string())),
+                        payload: Some(json!({ "number": card["number"] })),
+                        badges: if closed {
+                            vec![ui::CardBadge {
+                                text: "closed".to_owned(),
+                                tone: ui::Tone::Muted,
+                                icon: Some("issue-closed".to_owned()),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        properties: card
+                            .get("properties")
+                            .filter(|p| p.as_object().is_some_and(|p| !p.is_empty()))
+                            .cloned(),
+                    });
+                }
+            }
         }
     }
+    let on_move = can_move.then(|| ui::action("move", Some(json!({ "board": board.id })), None));
+    let mut children: Vec<Value> = switcher(boards, &board.id).into_iter().collect();
+    let layout = layout_text(board);
+    children.push(if layout.is_empty() {
+        ui::heading(&board.name, 2)
+    } else {
+        ui::heading_subtitled(&board.name, 2, &layout)
+    });
+    children.push(ui::board(&columns, &lanes, cards, on_move, defs));
     let unplaced = view["unplaced"].as_array().cloned().unwrap_or_default();
     if !unplaced.is_empty() {
-        let first = board
-            .columns
-            .first()
-            .map(|c| c.value.as_str())
-            .unwrap_or_default();
         children.push(ui::section(
             "Unplaced",
-            unplaced
-                .iter()
-                .map(|card| card_node(board, card, first))
-                .collect(),
+            vec![ui::list(
+                unplaced
+                    .iter()
+                    .map(|card| {
+                        ui::text(format!(
+                            "#{} {}",
+                            card["number"],
+                            card["title"].as_str().unwrap_or_default()
+                        ))
+                    })
+                    .collect(),
+            )],
         ));
     }
+    ui::doc_refreshing(ui::stack(children), &[REFRESH_ON])
+}
+
+/// The `board` page when there is no board: how to define one, and why definitions are not
+/// boards.
+fn boards_doc(invalid: &[(String, String)]) -> Value {
+    let mut children = vec![
+        ui::heading("Boards", 2),
+        ui::empty(
+            "No boards",
+            Some("Define boards in the repository's tartan configuration (settings.boards)."),
+        ),
+    ];
+    children.extend(invalid_alerts(invalid));
     ui::doc(ui::stack(children))
+}
+
+/// A warning for each board definition that is not a board, with why.
+fn invalid_alerts(invalid: &[(String, String)]) -> Vec<Value> {
+    invalid
+        .iter()
+        .map(|(id, problem)| {
+            ui::alert(
+                ui::Tone::Warning,
+                &format!("Board {id} is not valid"),
+                Some(ui::text(problem.clone())),
+            )
+        })
+        .collect()
 }
 
 struct Kanban;
@@ -328,20 +463,52 @@ impl Extension for Kanban {
         Ok(result.to_string())
     }
 
-    fn render(slot: String, ctx: SlotContext, props: Json) -> Result<Json, Error> {
-        if slot != "board" {
-            return Err(Error::not_found(format!("slot {slot}")));
+    fn render(renderer: String, ctx: SlotContext, props: Json) -> Result<Json, Error> {
+        if renderer != "board" {
+            return Err(Error::not_found(format!("renderer {renderer}")));
         }
-        let board = board_arg(&parse(&props)?, ctx.repo.as_deref())?;
-        Ok(board_doc(&board)?.to_string())
+        let props = parse(&props)?;
+        let chosen = route_param(&ctx, "board")
+            .map(str::to_owned)
+            .or_else(|| props["board"].as_str().map(str::to_owned));
+        let repo = ctx.repo.as_deref();
+        let can_move = has_right(&ctx, "write");
+        let doc = match chosen {
+            Some(id) => {
+                let board = board_arg(&json!({ "board": id }), repo)?;
+                let (boards, _) = boards(repo)?;
+                board_doc(&board, &boards, property_defs(repo), can_move)?
+            }
+            None => {
+                // The first board, with any invalid definitions named above it.
+                let (boards, invalid) = boards(repo)?;
+                match boards.first() {
+                    Some(first) => {
+                        let mut doc = board_doc(first, &boards, property_defs(repo), can_move)?;
+                        if let Some(children) = doc["root"]["children"].as_array_mut() {
+                            for (at, alert) in invalid_alerts(&invalid).into_iter().enumerate() {
+                                children.insert(at, alert);
+                            }
+                        }
+                        doc
+                    }
+                    None => boards_doc(&invalid),
+                }
+            }
+        };
+        Ok(doc.to_string())
     }
 
     fn on_action(action: String, payload: Json, ctx: SlotContext) -> Result<Json, Error> {
         if action != "move" {
             return Err(Error::not_found(format!("action {action}")));
         }
-        move_card(&parse(&payload)?, ctx.repo.as_deref())?;
-        Ok(ui::result::refresh(&["board"]).to_string())
+        let moved = move_card(&parse(&payload)?, ctx.repo.as_deref())?;
+        let toast = ui::result::toast(
+            ui::Tone::Success,
+            &format!("Moved #{}", moved["card"]["number"]),
+        );
+        Ok(ui::result::and(toast, ui::result::invalidate(&["board"])).to_string())
     }
 }
 
@@ -372,11 +539,41 @@ mod tests {
                 .unwrap_or_default(),
             version: 1,
         };
-        let doc = view_doc(&board, &board.view(&[card]));
-        let lane = &doc["root"]["children"][1];
-        assert_eq!(lane["t"], "stack");
-        assert_eq!(lane["children"][0], json!({"t": "person", "did": alice}));
-        let cell = &lane["children"][1]["children"][0]["children"];
-        assert_eq!(cell[1], json!({"t": "person", "did": alice}));
+        let defs = vec![json!({"name": "assignee", "kind": "person"})];
+        let doc = view_doc(
+            &board,
+            std::slice::from_ref(&board),
+            &board.view(&[card]),
+            defs.clone(),
+            true,
+        );
+        assert_eq!(doc["refreshOn"], json!([REFRESH_ON]));
+        assert_eq!(
+            doc["root"]["children"][0]["subtitle"],
+            "Lanes by assignee · grouped by assignee"
+        );
+        let node = &doc["root"]["children"][1];
+        assert_eq!(node["defs"], json!(defs));
+        assert_eq!(node["cards"][0]["title"], "One");
+        assert_eq!(node["cards"][0]["ref"], "#1");
+        assert_eq!(
+            node["cards"][0]["entity"],
+            json!({"kind": "issue", "id": "1"})
+        );
+        assert_eq!(node["cards"][0]["properties"], json!({"assignee": alice}));
+        assert_eq!(node["t"], "board");
+        assert_eq!(
+            node["lanes"][0]["header"],
+            json!({"t": "person", "did": alice})
+        );
+        assert_eq!(node["cards"][0]["lane"], alice);
+        assert_eq!(node["cards"][0]["payload"], json!({"number": 1}));
+        assert_eq!(
+            node["onMove"],
+            json!({"id": "move", "payload": {"board": "triage"}})
+        );
+        let read_only = view_doc(&board, &[], &board.view(&[]), Vec::new(), false);
+        assert!(read_only["root"]["children"][1].get("onMove").is_none());
+        assert!(read_only["root"]["children"][1].get("defs").is_none());
     }
 }

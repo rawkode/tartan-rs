@@ -40,6 +40,8 @@ pub enum Resource {
     Node,
     /// `-/extensions`: a repository's installations.
     Extensions,
+    /// `-/contributions`: the UI its installations contribute.
+    Contributions,
     /// `-/extensions/<extension>/<call>/<name>`: a tool, render or action call.
     ExtensionCall {
         /// The installation's extension id.
@@ -135,6 +137,7 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
     let parts: Vec<&str> = decoded.iter().map(String::as_str).collect();
     Some(match parts.as_slice() {
         ["extensions"] => Resource::Extensions,
+        ["contributions"] => Resource::Contributions,
         [
             "extensions",
             extension,
@@ -283,6 +286,12 @@ async fn handle(
         (Resource::Extensions, true) => crate::extension_routes::list_on_repo(state, &repo)
             .await
             .map(IntoResponse::into_response),
+        (Resource::Contributions, true) => {
+            let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
+            crate::extension_routes::contributions_on_repo(state, principal, &repo)
+                .await
+                .map(IntoResponse::into_response)
+        }
         (Resource::ExtensionCall { .. }, true) => Err(method_not_allowed()),
         (
             Resource::ExtensionCall {
@@ -512,6 +521,12 @@ mod tests {
         let recheck =
             parse("/-/api/tree/notes/-/commits/abc/signature/recheck", None).expect("parses");
         assert_eq!(recheck.resource, Resource::Recheck("abc".to_owned()));
+        assert_eq!(
+            parse("/-/api/tree/a/b/-/contributions", None)
+                .expect("parses")
+                .resource,
+            Resource::Contributions
+        );
         assert_eq!(
             parse("/-/api/tree/a/-/config/status", None)
                 .expect("parses")

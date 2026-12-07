@@ -17,6 +17,9 @@ process.env.PUBLIC_TARTAN_GATEWAY ??= gateway;
 // for its CSRF check; `xfwd` adds `X-Forwarded-For`, which the gateway trusts from this proxy
 // (`TARTAN_TRUSTED_PROXIES`) to rate-limit sign-in per client address.
 const forward = { target: gateway, changeOrigin: true, ws: false, xfwd: true } as const;
+// `<path>.git/{info/refs,git-upload-pack,git-receive-pack}`, with any query: Git's three smart HTTP
+// endpoints, which the gateway serves for the repository at `<path>`.
+const GIT = "^/[a-z0-9][a-z0-9/-]*\\.git/(info/refs|git-upload-pack|git-receive-pack)(\\?.*)?$";
 
 export default defineConfig({
 	output: "static",
@@ -36,12 +39,15 @@ export default defineConfig({
 			proxy: {
 				"/-/": forward,
 				"/v2/": forward,
+				// Git smart HTTP at a repository's path: the clone URL is on this origin.
+				[GIT]: forward,
 			},
 		},
 		preview: {
 			proxy: {
 				"/-/": forward,
 				"/v2/": forward,
+				[GIT]: forward,
 			},
 		},
 	},

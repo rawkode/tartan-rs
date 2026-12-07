@@ -12,6 +12,7 @@ import { badge, button, card } from "styled-system/recipes";
 import { account, describeMe, isPrivate, isReadOnly, signedIn } from "../lib/account.ts";
 import { READ_ONLY_MESSAGE } from "../lib/api.ts";
 import { loadAccount, signOut } from "../lib/client.ts";
+import { layout } from "../lib/layout.ts";
 import { settings, type ThemePreference } from "../lib/settings.ts";
 import { OPEN_TO_EVERYONE_SIGNED_IN } from "../router.ts";
 import AccountMenu from "./AccountMenu.vue";
@@ -34,7 +35,7 @@ const leave = async () => {
 
 const org = computed(() => (typeof route.params.org === "string" ? route.params.org : undefined));
 const repo = computed(() => (typeof route.params.repo === "string" ? route.params.repo : undefined));
-const wide = computed(() => route.name === "boards");
+const wide = computed(() => layout.wide);
 
 const themes: { value: ThemePreference; icon: IconName; label: string }[] = [
 	{ value: "system", icon: "monitor", label: "System theme" },
@@ -51,14 +52,13 @@ const styles = {
 	skip: css({
 		position: "absolute",
 		left: "2",
-		top: "-12",
+		top: "-16",
 		zIndex: 100,
 		bg: "bg.surface",
 		px: "3",
 		py: "2",
 		borderRadius: "md",
-		boxShadow: "md",
-		_focus: { top: "2" },
+		_focus: { top: "2", boxShadow: "md" },
 	}),
 	header: css({
 		position: "sticky",
@@ -66,14 +66,14 @@ const styles = {
 		zIndex: 20,
 		bg: "bg.surface/85",
 		backdropFilter: "saturate(1.4) blur(10px)",
-		borderBottomWidth: "1px",
-		borderColor: "border.default",
+		// The sett stripe: the forge's signature under its header.
+		_after: { content: "''", display: "block", h: "2px", backgroundImage: "token(gradients.sett)" },
 	}),
 	bar: css({
 		display: "flex",
 		alignItems: "center",
 		gap: "3",
-		h: "14",
+		h: "12",
 		px: { base: "4", md: "6" },
 		mx: "auto",
 	}),
@@ -82,10 +82,10 @@ const styles = {
 		alignItems: "center",
 		gap: "2",
 		fontWeight: "semibold",
-		fontSize: "md",
+		fontSize: "lg",
 		letterSpacing: "-0.01em",
 		borderRadius: "md",
-		_focusVisible: { outline: "2px solid", outlineColor: "focus", outlineOffset: "2px" },
+		focusRing: "outside",
 	}),
 	crumbs: css({
 		display: "flex",
@@ -101,7 +101,7 @@ const styles = {
 			overflow: "hidden",
 			textOverflow: "ellipsis",
 			_hover: { bg: "bg.subtle", color: "fg.default" },
-			_focusVisible: { outline: "2px solid", outlineColor: "focus" },
+			focusRing: "outside",
 		},
 	}),
 	current: css({ color: "fg.default", fontWeight: "medium" }),
@@ -117,7 +117,7 @@ const styles = {
 		gap: "2",
 		px: { base: "4", md: "6" },
 		py: "2",
-		fontSize: "sm",
+		fontSize: "md",
 		bg: "warning.subtle",
 		color: "warning.fg",
 		borderBottomWidth: "1px",
@@ -125,7 +125,7 @@ const styles = {
 	}),
 	private: css({ maxW: "xl", mx: "auto", mt: "12" }),
 	privateBody: css({ display: "grid", gap: "4", textAlign: "center", justifyItems: "center" }),
-	privateTitle: css({ fontSize: "lg", fontWeight: "semibold" }),
+	privateTitle: css({ fontSize: "xl", fontWeight: "semibold" }),
 };
 const cardStyles = card();
 </script>
