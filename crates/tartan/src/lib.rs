@@ -6,6 +6,8 @@
 //! - `/-/auth/…`: ATProto OAuth sign-in ([`auth`]), and `tt`'s client metadata and CLI
 //!   hand-off ([`cli_auth`]).
 //! - `/-/hooks/git-host`: ref events from the Git host, signed with the shared webhook secret.
+//! - `<path>.git/…`: Git smart HTTP for the repository at `<path>`, forwarded to its location on
+//!   the Git host ([`git_proxy`]).
 //! - `/v2/…`: the forge's read-only CUE registry ([`registry`]), filled at startup by
 //!   [`sync::sync_modules`] from the modules the deployment configuration lists.
 //!
@@ -20,6 +22,7 @@ pub mod cli_auth;
 pub mod client_ip;
 mod extension_routes;
 mod gateway;
+mod git_proxy;
 pub mod jetstream;
 pub mod oidc;
 mod people_routes;
@@ -27,9 +30,11 @@ pub mod registry;
 pub mod settings;
 mod signature_routes;
 pub mod sync;
+mod tree;
 
 pub use crate::access::{Access, AccessConfig, Principal, Rights};
 pub use crate::api_error::ApiError;
 pub use crate::gateway::{GatewayState, router};
 pub use crate::registry::RegistryStore;
 pub use crate::sync::{Problem, SyncReport, SyncTargets, sync_modules};
+pub use crate::tree::Tree;
