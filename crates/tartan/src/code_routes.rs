@@ -7,13 +7,18 @@
 //! policy, operations and task routes are not. Each commit the host lists or shows gains its
 //! Jujutsu `change_id` when it records one.
 
+use axum::Json;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::Response;
-use serde_json::Value;
-use tartan_forge::{BrowseReply, NodeInfo, git_host_browse, git_host_change_ids};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+use tartan_forge::{
+    BrowseReply, ChangeRevisions, NodeInfo, git_host_browse, git_host_change_ids, is_change_id,
+    repo_handle,
+};
 
 use crate::ApiError;
+use crate::gateway::GatewayState;
 
 /// The most commits one page may ask the Git host for, so change ids stay cheap to read.
 const PAGE_MAX: usize = 200;
@@ -32,6 +37,8 @@ pub(crate) fn allowed(rest: &str) -> bool {
         "commit" => tail.len() == 1 && !tail[0].is_empty(),
         "resolve" => true,
         "tree" | "blob" => !tail.is_empty() && !tail[0].is_empty(),
+        // Answered by the forge, not the Git host: a change's recorded revisions.
+        "revisions" => matches!(tail.as_slice(), [change] if is_change_id(change)),
         _ => false,
     }
 }
@@ -74,11 +81,20 @@ fn location(node: &NodeInfo) -> Result<(String, String), ApiError> {
 /// `-/code/<rest>`, where an empty `rest` is `refs` (the default branch). `rest` must already
 /// have passed [`allowed`].
 pub(crate) async fn browse_node(
+    state: &GatewayState,
     node: &NodeInfo,
     rest: &str,
     query: Option<&str>,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
+    if let Some(change) = rest.strip_prefix("revisions/") {
+        let revisions = repo_handle(&state.client, &node.id, node.pool.clone())?
+            .send(ChangeRevisions {
+                change_id: change.to_owned(),
+            })
+            .await?;
+        return Ok(Json(json!({ "change_id": change, "revisions": revisions })).into_response());
+    }
     let (owner, name) = location(node)?;
     let query = query.map(|q| cap_page(rest, q));
     let if_none_match = headers
@@ -216,6 +232,7 @@ mod tests {
             "blob/main/README.md",
             "commits",
             "commit/abc123",
+            "revisions/zzzzyyyyxxxxwwwwvvvvuuuuttttssss",
         ] {
             assert!(allowed(rest), "{rest}");
         }
@@ -232,6 +249,9 @@ mod tests {
             "tree",
             "tree/main/../../x",
             "blob/main/./x",
+            "revisions",
+            "revisions/abc",
+            "revisions/zzzzyyyyxxxxwwwwvvvvuuuuttttssss/x",
         ] {
             assert!(!allowed(rest), "{rest}");
         }
