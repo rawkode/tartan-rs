@@ -6,12 +6,19 @@
 
 import { account, rights, setAccount } from "./account.ts";
 import { createClient } from "./api.ts";
-import { createSandboxFetch } from "./sandbox.ts";
+import { createRegistry } from "./contributions.ts";
 import { settings } from "./settings.ts";
 
-let sandboxFetch: typeof fetch | undefined;
+let sandboxFetch: Promise<typeof fetch> | undefined;
 
-const sandbox = (): typeof fetch => sandboxFetch ??= createSandboxFetch({ latencyMs: 120 });
+/**
+ * The sandbox's `fetch`, loaded on first use: its sample data stays out of the entry chunk
+ * until the sandbox is turned on.
+ */
+const sandbox = (): Promise<typeof fetch> =>
+	sandboxFetch ??= import("./sandbox.ts").then(({ createSandboxFetch }) =>
+		createSandboxFetch({ latencyMs: 120 })
+	);
 
 let unauthorized: () => void = () => {};
 
@@ -21,7 +28,8 @@ export const onUnauthorized = (handler: () => void): void => {
 };
 
 export const client = createClient({
-	fetch: (input, init) => (settings.sandbox ? sandbox()(input, init) : fetch(input, init)),
+	fetch: async (input, init) =>
+		settings.sandbox ? (await sandbox())(input, init) : fetch(input, init),
 	rights: () => (account.status === "ready" ? rights.value : null),
 	onUnauthorized: () => {
 		setAccount({ anonymous: true, dev_identity: account.me?.dev_identity ?? false });
@@ -51,3 +59,12 @@ export const signOut = async (): Promise<void> => {
 	if (!settings.sandbox) await client.signOut();
 	setAccount({ anonymous: true, dev_identity: account.me?.dev_identity ?? false });
 };
+
+/**
+ * The contributions of the repositories this page has visited: one listing per repository
+ * (and per gateway, so turning the sandbox on never shows the real forge's listing).
+ */
+export const registry = createRegistry(
+	(org, repo, signal) => client.contributions(org, repo, signal),
+	() => (settings.sandbox ? "sandbox" : "gateway"),
+);

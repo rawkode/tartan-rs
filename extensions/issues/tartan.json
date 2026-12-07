@@ -4,7 +4,7 @@
 	"name": "Issues",
 	"description": "Per-repository issues with typed properties (tartan.rawkode.academy/types), optionally filed against a project; every write emits the issue as x.issues.tartan.rawkode.academy.issue.created or .updated, so other extensions can build on them",
 	"version": "0.7.0",
-	"api": "tartan:ext@0.1.0",
+	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"storage": {
 		"scope": "repo",
@@ -17,20 +17,125 @@
 	},
 	"permissions": {},
 	"contributes": {
+		"pages": [
+			{
+				"id": "issues",
+				"route": "",
+				"title": "Issues",
+				"render": "issues"
+			},
+			{
+				"id": "new",
+				"route": "new",
+				"title": "New issue",
+				"render": "new"
+			},
+			{
+				"id": "issue",
+				"route": ":number",
+				"title": "Issue",
+				"render": "issue"
+			}
+		],
 		"slots": [
 			{
 				"slot": "repo.tab",
-				"id": "issues",
-				"label": "Issues",
-				"route": "issues",
-				"when": "node.kind == 'repo'",
-				"role": 20
+				"id": "issues-tab",
+				"page": "issues",
+				"icon": "issue-opened",
+				"badge": "open",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "issue-page",
+				"page": "issue",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "new-issue-page",
+				"page": "new",
+				"right": "write"
+			}
+		],
+		"actions": [
+			{
+				"id": "create",
+				"right": "write",
+				"description": "Open an issue from the list page's form: _title, _body and one field per property.",
+				"input": {
+					"type": "object",
+					"required": [
+						"_title"
+					],
+					"properties": {
+						"_title": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 200
+						},
+						"_body": {
+							"type": "string",
+							"maxLength": 20000
+						}
+					}
+				},
+				"invalidates": [
+					"issues"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.issue.created"
+				]
+			},
+			{
+				"id": "update",
+				"right": "write",
+				"description": "Change an issue's title, body, properties or state.",
+				"input": {
+					"$ref": "#/tools/update/input"
+				},
+				"invalidates": [
+					"issues",
+					"issue"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.issue.updated"
+				]
+			},
+			{
+				"id": "close",
+				"right": "write",
+				"input": {
+					"$ref": "#/tools/close/input"
+				},
+				"invalidates": [
+					"issues",
+					"issue"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.issue.updated"
+				]
+			},
+			{
+				"id": "reopen",
+				"right": "write",
+				"input": {
+					"$ref": "#/tools/reopen/input"
+				},
+				"invalidates": [
+					"issues",
+					"issue"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.issue.updated"
+				]
 			}
 		],
 		"tools": [
 			{
 				"name": "list",
-				"description": "List the repository's issues, newest first, without their bodies; with project, only that project's.",
+				"description": "List the repository's issues, newest first, without their bodies; with project, only that project's; with q, only those whose title contains it or whose number it is.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -57,6 +162,11 @@
 							"maxLength": 512,
 							"description": "Only this project's issues: a root path (crates/lsp), as the kernel passes it"
 						},
+						"q": {
+							"type": "string",
+							"maxLength": 200,
+							"description": "Only issues whose title contains this (ignoring case), or the issue of this number (12 or #12)"
+						},
 						"before": {
 							"type": "integer",
 							"minimum": 1,
@@ -65,7 +175,6 @@
 						}
 					}
 				},
-				"role": 20,
 				"export": "issues@1",
 				"access": "read",
 				"output": {
@@ -280,7 +389,6 @@
 						}
 					}
 				},
-				"role": 20,
 				"export": "issues@1",
 				"access": "read",
 				"output": {
@@ -426,7 +534,6 @@
 						}
 					}
 				},
-				"role": 20,
 				"export": "issues@1",
 				"access": "write",
 				"output": {
@@ -551,7 +658,6 @@
 						}
 					}
 				},
-				"role": 30,
 				"export": "issues@1",
 				"access": "write",
 				"output": {
@@ -676,7 +782,6 @@
 						}
 					}
 				},
-				"role": 30,
 				"export": "issues@1",
 				"access": "write",
 				"output": {
@@ -835,7 +940,6 @@
 						}
 					}
 				},
-				"role": 30,
 				"access": "write",
 				"export": "issues@1",
 				"output": {
@@ -945,7 +1049,6 @@
 					"additionalProperties": false,
 					"properties": {}
 				},
-				"role": 20,
 				"access": "read",
 				"export": "issues@1",
 				"output": {

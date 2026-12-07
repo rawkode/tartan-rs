@@ -1,7 +1,8 @@
 /**
  * A typed client for the Tartan gateway's HTTP API, the sign-in routes the page itself calls,
- * and the first-party extensions' tools, which the gateway exposes at
- * `POST /-/api/orgs/{org}/repos/{repo}/extensions/{extension}/{call}/{name}`.
+ * and the extensions installed on repositories: the UI they contribute, and their renders,
+ * actions and tools at `POST /-/api/orgs/{org}/repos/{repo}/extensions/{extension}/{call}/{name}`.
+ * The client names no extension: what to call comes from the contributions listing.
  *
  * Requests carry the browser's session cookie (`credentials: "same-origin"`) and never an
  * `Authorization` header. Failures become `ApiError`s that keep the gateway's problem body
@@ -13,28 +14,20 @@
  */
 
 import { isAccountId } from "./account-id.ts";
+import type { ActionBody, Contributions, RenderBody } from "./contributions.ts";
+import type { ActionResult, UiDocument } from "./tartan-ui.ts";
 import type {
 	AuthProviders,
-	BoardList,
-	BoardView,
 	CallKind,
-	Card,
 	CommitSignature,
 	ConfigStatus,
 	Installation,
-	Issue,
-	IssueChange,
-	IssueCreateInput,
-	IssueListInput,
-	IssueListOutput,
-	IssueUpdateInput,
 	Me,
 	NewToken,
 	OrgStatus,
 	OrgSummary,
 	PersonInfo,
 	ProblemBody,
-	PropertyDef,
 	RefSignature,
 	RepoInfo,
 	RepoSummary,
@@ -44,11 +37,6 @@ import type {
 	TokenInfo,
 	TokenRequest,
 } from "./types.ts";
-
-/** The id Issues installs under. */
-export const ISSUES_ID = "issues.tartan.rawkode.academy";
-/** The id Kanban installs under. */
-export const KANBAN_ID = "kanban.tartan.rawkode.academy";
 
 /** What a write refused for lack of a right says (design D15, *Read-only presentation*). */
 export const READ_ONLY_MESSAGE = "Read-only: only forge owners can make changes until membership exists.";
@@ -105,6 +93,24 @@ const isProblem = (value: unknown): value is ProblemBody =>
 
 const segment = (value: string): string => encodeURIComponent(value);
 
+const UNREACHABLE_MESSAGE =
+	"Could not reach the gateway. Is it running, and is the dev server's proxy pointing at it?";
+
+const looksLikeHtml = (response: Response, text: string): boolean =>
+	(response.headers.get("content-type") ?? "").includes("text/html") || /^\s*</.test(text);
+
+/**
+ * Whether a failure means the gateway did not answer at all: the network failed, a proxy
+ * in front of it answered for it (502, 503, 504 with no problem body), or a page came back
+ * instead of the API.
+ */
+export const isUnreachable = (error: unknown): boolean =>
+	error instanceof ApiError &&
+	(error.status === 0 || ([502, 503, 504].includes(error.status) && error.problem === null));
+
+/** Whether a failure is the gateway saying there is no such thing (or none the caller may see). */
+export const isNotFound = (error: unknown): boolean => error instanceof ApiError && error.status === 404;
+
 /** Creates a client for one gateway. */
 export const createClient = (options: ClientOptions) => {
 	const baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
@@ -129,13 +135,7 @@ export const createClient = (options: ClientOptions) => {
 			response = await doFetch(`${baseUrl}${path}`, init);
 		} catch (cause) {
 			if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
-			throw new ApiError(
-				0,
-				null,
-				"Could not reach the gateway. Is it running, and is the dev server's proxy pointing at it?",
-				method,
-				path,
-			);
+			throw new ApiError(0, null, UNREACHABLE_MESSAGE, method, path);
 		}
 		const text = await response.text();
 		let parsed: unknown = undefined;
@@ -146,16 +146,21 @@ export const createClient = (options: ClientOptions) => {
 				parsed = undefined;
 			}
 		}
+		// A page instead of JSON is not the gateway answering: a proxy's error page, or a static
+		// host's fallback when no gateway is behind it. Its markup is never shown.
+		const page = parsed === undefined && looksLikeHtml(response, text);
+		if (response.ok && page) throw new ApiError(0, null, UNREACHABLE_MESSAGE, method, path);
 		if (!response.ok) {
 			if (response.status === 401) options.onUnauthorized?.();
 			const problem = isProblem(parsed) ? parsed : null;
 			const rights = options.rights?.() ?? null;
 			const lacksRight = response.status === 403 && need !== undefined && rights !== null &&
 				!rights.includes(need);
+			const silent = text.trim().length === 0 || page;
 			const message = lacksRight ? READ_ONLY_MESSAGE : problem?.error ??
-				(response.status >= 500 && text.length === 0
+				(response.status >= 500 && silent
 					? "The gateway did not answer (is it running?)"
-					: text.trim() || response.statusText || `HTTP ${response.status}`);
+					: (!page && text.trim()) || response.statusText || `HTTP ${response.status}`);
 			throw new ApiError(response.status, problem, message, method, path);
 		}
 		return parsed as T;
@@ -184,38 +189,37 @@ export const createClient = (options: ClientOptions) => {
 	const commitPath = (org: string, repo: string, sha: string) =>
 		`${repoPath(org, repo)}/commits/${segment(sha)}/signature`;
 
-	/** Issues' tools on one repository. */
-	const issues = (org: string, repo: string) => {
-		const tool = <T>(name: string, input: unknown, signal?: AbortSignal) =>
-			call<T>(org, repo, ISSUES_ID, "tools", name, input, signal);
-		return {
-			list: (input: IssueListInput = {}, signal?: AbortSignal) =>
-				tool<IssueListOutput>("list", input, signal),
-			get: (number: number, signal?: AbortSignal) =>
-				tool<{ issue: Issue }>("get", { number }, signal).then((out) => out.issue),
-			create: (input: IssueCreateInput) =>
-				tool<{ issue: Issue }>("create", input).then((out) => out.issue),
-			update: (input: IssueUpdateInput) => tool<IssueChange>("update", input),
-			close: (number: number) => tool<IssueChange>("close", { number }),
-			reopen: (number: number) => tool<IssueChange>("reopen", { number }),
-			properties: (signal?: AbortSignal) =>
-				tool<{ properties: PropertyDef[] }>("properties", {}, signal).then((out) =>
-					out.properties
-				),
-		};
-	};
+	/** Renders a page or slot entry: a tartan-ui@2 document. */
+	const render = (
+		org: string,
+		repo: string,
+		extension: string,
+		name: string,
+		body: RenderBody,
+		signal?: AbortSignal,
+	) => call<UiDocument>(org, repo, extension, "render", name, body, signal);
 
-	/** Kanban's tools on one repository. */
-	const kanban = (org: string, repo: string) => {
-		const tool = <T>(name: string, input: unknown, signal?: AbortSignal) =>
-			call<T>(org, repo, KANBAN_ID, "tools", name, input, signal);
-		return {
-			listBoards: (signal?: AbortSignal) => tool<BoardList>("list_boards", {}, signal),
-			board: (board: string, signal?: AbortSignal) => tool<BoardView>("board", { board }, signal),
-			move: (board: string, number: number, column: string) =>
-				tool<{ card: Card }>("move", { board, number, column }).then((out) => out.card),
-		};
-	};
+	/** Runs a declared action. */
+	const act = (org: string, repo: string, extension: string, action: string, body: ActionBody) =>
+		call<ActionResult>(org, repo, extension, "actions", action, body);
+
+	/** Calls a tool; reading ones need only `read`, as the forge runs them read-only for readers. */
+	const tool = <T = unknown>(
+		org: string,
+		repo: string,
+		extension: string,
+		name: string,
+		args: unknown,
+		signal?: AbortSignal,
+		need: Right = "write",
+	): Promise<T> =>
+		request<T>(
+			"POST",
+			`${repoPath(org, repo)}/extensions/${segment(extension)}/tools/${segment(name)}`,
+			args,
+			signal,
+			need,
+		);
 
 	return {
 		/** Who the caller is; anonymous callers get `{anonymous: true}`, not a 401. */
@@ -280,9 +284,13 @@ export const createClient = (options: ClientOptions) => {
 			request<RepoView>("GET", repoPath(org, repo), undefined, signal),
 		listExtensions: (org: string, repo: string, signal?: AbortSignal) =>
 			request<Installation[]>("GET", `${repoPath(org, repo)}/extensions`, undefined, signal),
+		/** The UI the repository's enabled installations contribute, for this caller. */
+		contributions: (org: string, repo: string, signal?: AbortSignal) =>
+			request<Contributions>("GET", `${repoPath(org, repo)}/contributions`, undefined, signal),
 		call,
-		issues,
-		kanban,
+		render,
+		act,
+		tool,
 	};
 };
 
