@@ -11,7 +11,6 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import { useRouter } from "vue-router";
 import { css } from "styled-system/css";
-import { button } from "styled-system/recipes";
 import { ApiError, isNotFound } from "../../lib/api.ts";
 import { client, registry } from "../../lib/client.ts";
 import { basePath, type Contribution, entityPath, mayRun, resolveHref, type ViewContext } from "../../lib/contributions.ts";
@@ -19,7 +18,7 @@ import { settings } from "../../lib/settings.ts";
 import type { UiDocument, UiNode } from "../../lib/tartan-ui.ts";
 import { onInvalidate, runAction } from "../../lib/ui-actions.ts";
 import type { UiContext } from "../../lib/ui-context.ts";
-import Icon from "../ui/Icon.vue";
+import { IconButton } from "../ds";
 import MissingNotice from "../ui/MissingNotice.vue";
 import ProblemAlert from "../ui/ProblemAlert.vue";
 import Skeleton from "../ui/Skeleton.vue";
@@ -226,7 +225,7 @@ const styles = {
 	dot: css({
 		w: "2",
 		h: "2",
-		borderRadius: "full",
+		borderRadius: "xs",
 		bg: "fg.subtle",
 		"&[data-live=true]": { bg: "success.solid", boxShadow: "0 0 0 3px token(colors.success.subtle)" },
 	}),
@@ -261,9 +260,7 @@ const styles = {
 				{{ paused ? "Paused" : "Live" }}
 			</button>
 			<span :class="styles.updated" aria-live="off">{{ updatedText }}</span>
-			<button type="button" :class="button({ size: 'sm', variant: 'ghost' })" aria-label="Refresh" title="Refresh" @click="load({ quiet: true })">
-				<Icon name="refresh" :size="14" />
-			</button>
+			<IconButton icon="refresh" label="Refresh" size="sm" @click="load({ quiet: true })" />
 		</div>
 		<div>
 			<UiRenderer :doc="doc" :ctx="context" />
