@@ -2,6 +2,7 @@ import vue from "@astrojs/vue";
 import pandacss from "@pandacss/vite";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "astro/config";
+import { GATEWAY_PATHS, servedUrl } from "./src/lib/app-routes.ts";
 
 /**
  * The gateway the dev server forwards API and registry requests to. The browser only ever
@@ -17,9 +18,16 @@ process.env.PUBLIC_TARTAN_GATEWAY ??= gateway;
 // for its CSRF check; `xfwd` adds `X-Forwarded-For`, which the gateway trusts from this proxy
 // (`TARTAN_TRUSTED_PROXIES`) to rate-limit sign-in per client address.
 const forward = { target: gateway, changeOrigin: true, ws: false, xfwd: true } as const;
-// `<path>.git/{info/refs,git-upload-pack,git-receive-pack}`, with any query: Git's three smart HTTP
-// endpoints, which the gateway serves for the repository at `<path>`.
-const GIT = "^/[a-z0-9][a-z0-9/-]*\\.git/(info/refs|git-upload-pack|git-receive-pack)(\\?.*)?$";
+
+/**
+ * The gateway's paths go to the gateway; everything else stays here, where a browser navigating
+ * to an app route (`/acme/api/-/issues`, `/-/design`) gets the app's page. The last entry
+ * matches every request and never forwards: its `bypass` names the URL to serve instead.
+ */
+const proxy = {
+	...Object.fromEntries(GATEWAY_PATHS.map((pattern) => [pattern, forward])),
+	"^/": { ...forward, bypass: servedUrl },
+};
 
 export default defineConfig({
 	output: "static",
@@ -36,19 +44,8 @@ export default defineConfig({
 			// The forge's `TARTAN_PUBLIC_URL` names this exact origin, so a server that cannot get
 			// its port fails instead of moving to another, where sign-in would not work.
 			strictPort: true,
-			proxy: {
-				"/-/": forward,
-				"/v2/": forward,
-				// Git smart HTTP at a repository's path: the clone URL is on this origin.
-				[GIT]: forward,
-			},
+			proxy,
 		},
-		preview: {
-			proxy: {
-				"/-/": forward,
-				"/v2/": forward,
-				[GIT]: forward,
-			},
-		},
+		preview: { proxy },
 	},
 });
